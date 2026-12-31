@@ -87,6 +87,31 @@ def start(args, env, cwd):
         if MARK.encode() in ESCAPES.sub(b"", got): return s, time.perf_counter() - t0
     sys.exit(f"{args[0]} never showed a key. Its screen:\n" + ESCAPES.sub(b" ", s.seen).decode(errors="replace")[-1500:])
 
+STREAMER = """#!/usr/bin/env python3
+import json, sys, time
+def out(m): print(json.dumps(m | {"session_id": "s"}), flush=True)
+def part(e): out({"type": "stream_event", "event": e, "parent_tool_use_id": None})
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+    if m["type"] != "user": continue
+    out({"type": "system", "subtype": "init", "model": "stand-in"})
+    part({"type": "message_start", "message": {"id": "m", "role": "assistant", "content": []}})
+    part({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+    text = ""
+    for i in range(500):
+        piece = f"word{i} " + ("\\n\\n" if i % 40 == 39 else ""); text += piece
+        part({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": piece}}); time.sleep(0.01)
+    out({"type": "assistant", "message": {"id": "m", "role": "assistant", "content": [{"type": "text", "text": text}]}, "parent_tool_use_id": None})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": text})
+"""
+
+def cpu(pid):
+    """Processor time a process has used, in ms."""
+    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    return (int(f[11]) + int(f[12])) * 1000 / os.sysconf("SC_CLK_TCK")
+
 def main():
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 10
     root = tempfile.mkdtemp(prefix="capillary-bench-")
@@ -149,12 +174,27 @@ def run(rounds, root):
             s.drain(0.03, 0.5); t0 = time.perf_counter(); s.write("\x1b[5~")
             if s.read(2): o["page_ms"].append((time.perf_counter() - t0) * 1000)
         o["own_mb"].append(memory([s.pid])); s.close()
+    # 500 pieces of a reply in about 5 s, at the end of that conversation, typing meanwhile.
+    os.makedirs(f"{root}/bin"); open(f"{root}/bin/claude", "w").write(STREAMER); os.chmod(f"{root}/bin/claude", 0o755)
+    for _ in range(3):
+        s, _ = start([CAPILLARY, "-c"], env | {"PATH": f"{root}/bin:{env['PATH']}"}, work); s.drain(); s.write("\r")
+        end = time.time() + 10
+        while time.time() < end and b"word20" not in s.seen: s.read(0.02)
+        before, t0 = cpu(s.pid), time.time()
+        for _ in range(10):
+            s.write(MARK); d = s.until_mark(2)
+            if d: o.setdefault("key_streaming_ms", []).append(d * 1000)
+            t1 = time.time() + 0.3
+            while time.time() < t1: s.read(0.02)
+        if b"word150" not in s.seen: sys.exit("The stand-in did not stream.")
+        o.setdefault("streaming_cpu_percent", []).append((cpu(s.pid) - before) / (time.time() - t0) / 10); s.close()
     print(f"{'':28}{'start ms':>22}{'agent ready ms':>24}{'key ms':>22}{'page ms':>22}{'own MB':>20}{'all MB':>20}")
-    for name, o in out.items():
+    for name, o in out.items():  # `o` ends as the long conversation.
         row = f"{name:28}"
         for k, w in (("start_ms", 18), ("ready_ms", 20), ("key_ms", 18), ("page_ms", 18), ("own_mb", 16), ("tree_mb", 16)):
             v = o.get(k); row += (f"{statistics.median(v):.1f} ({min(v):.1f}–{max(v):.1f})" if v else "–").rjust(w + 4)
         print(row)
+    for k in ("key_streaming_ms", "streaming_cpu_percent"): print(f"while a reply streams into it, {k}: {statistics.median(o[k]):.1f} ({min(o[k]):.1f}–{max(o[k]):.1f})")
     os.makedirs(f"{HERE}/results", exist_ok=True)
     json.dump({"rounds": rounds, "date": time.strftime("%Y-%m-%d"), "results": out}, open(f"{HERE}/results/latest.json", "w"), indent=1)
 
