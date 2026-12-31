@@ -1,54 +1,120 @@
+<div align="center">
+
+<img src="share/capillary.svg" width="96" alt="">
+
 # Capillary
 
-One terminal for Claude Code and Codex. It runs both on the subscriptions you already have, and moves a
-live task from one to the other without losing the thread. Written in [Blood](https://github.com/anomalyco/blood).
+**Claude Code and Codex in one terminal, on the subscriptions you already have. Written in [Blood](https://github.com/anomalyco/blood).**
 
-```
-  ▌ What is the codeword of this project? Then edit hello.py so greet returns "hey".
-  ✓ Read hello.py
-  ✓ Edit hello.py
-  The codeword is HERON. I changed greet in hello.py to return "hey".
-  ── Codex has the task ──
-  ▌ Now add a line # done at the end.
-  ◌ Run printf '\n# done\n' >> hello.py
-  Codex asks to run:
-  printf '\n# done\n' >> hello.py
-  Y  yes     A  this command this session     N  no     or type why not
-```
+[Install](#install) · [What it does](#what-it-does) · [Keys](#keys) · [Your subscriptions](#your-subscriptions) · [Benchmarks](BENCHMARKS.md) · [Known limits](#known-limits)
+
+<a href="https://cdn.jsdelivr.net/gh/ShashGreninja/capillary@da7080bfdb95c524da113b1652bb96677cb8e4e4/share/media/capillary.mp4"><img src="share/media/preview.webp" width="800" alt="Capillary in 28 seconds: click to watch with sound"></a>
+
+**[▶ Watch it with sound](https://cdn.jsdelivr.net/gh/ShashGreninja/capillary@da7080bfdb95c524da113b1652bb96677cb8e4e4/share/media/capillary.mp4)** (28 seconds, with some flashing)
+
+</div>
+
+## Why Capillary
+
+You pay for two agents, and they have never met. When one is stuck or its plan runs out, you open the other and explain everything
+again. In Capillary you press **Ctrl+T**, and the other agent carries on with the same task.
+
+| Interface only, no agent started | Capillary | Claude Code | Codex |
+| --- | ---: | ---: | ---: |
+| **Start until a typed key shows** | **4.1 ms** | 1160 ms | 112 ms |
+| **A key until it shows** | **0.7 ms** | 3.4 ms | **0.7 ms** |
+| **Memory** | **5 MB** | 140 MB | 216 MB |
+| **Size on disk** | **2.6 MB** | 312 MB | 303 MB |
+
+Measured on one laptop. **This compares a part with a whole:** the real `claude` and `codex` still do the work underneath, so your
+first answer does not come sooner. Claude Code's start also varies a lot. [BENCHMARKS.md](BENCHMARKS.md) has the method, the memory
+with an agent running, and where Capillary loses.
 
 ## What it does
 
-- **Hands tasks over.** Ctrl+T gives the task to the other agent. It is told what was said, done and changed
-  since it last looked. Capillary puts this together itself, so it costs nothing and works when a plan has run
-  out. F4 shows it before it is sent. When a plan's limit is reached, Enter hands the task over.
-- **Lets one ask the other.** Either agent can hand a subtask to the other and use the answer. You are asked
-  first. The helper is held to the same mode as the agent that asked, and cannot pass the work on.
-- **Shares your setup.** Skills, MCP servers and instructions (`CLAUDE.md`, `AGENTS.md`) that only one of them
-  has are lent to the other for the session. Neither program's files are changed. F5 lists what came from where.
-- **Undoes turns.** Ctrl+B takes back the file changes of the last turn, Ctrl+F puts them back. The pictures
-  this needs are kept apart from your project and its git history.
-- **Runs up to eight tasks at once.** A second task in a folder can have a git worktree of its own, to apply or
-  discard with Ctrl+G. Closed tasks are saved; Ctrl+P finds them, and `capillary -c` goes on with the last one.
-- **Shows its thinking.** While an agent thinks you see for how long, and what it tells about it. Afterwards that folds to one
-  line; click it or press Ctrl+O to read it. These are the programs' own summaries, not every thought.
-- **Keeps you in charge.** Type while an agent works to steer it, Esc to stop it, Ctrl+K to stop one helper.
-  Questions show what would change. Read only, Ask, Auto-edit and Plan work for both agents.
+### Hand a live task to the other agent
 
-Press `?` to see all keys. F3 chooses the model and how hard it thinks.
+<img src="share/media/handoff.png" width="800" alt="Claude adds a retry to fetch(), then Codex takes the task and writes a test for it">
 
-## Get started
+**Ctrl+T**. The other agent is told what was said, done and changed since it last looked. Capillary puts this together itself, so it
+costs nothing and works when a plan has run out. F4 shows it before it is sent. When a plan's limit is reached, Enter hands the task over.
+
+### And the rest
+
+<table>
+<tr>
+<td width="50%"><img src="share/media/ask.png" alt="Claude asks Codex for the worst bug in a file and reports its answer"><br><b>One asks the other</b><br>Either agent can give the other a subtask and use the answer. You are asked first. The helper is held to the same mode and cannot pass the work on.</td>
+<td width="50%"><img src="share/media/undo.png" alt="A question: undo the changes of this turn?"><br><b>Undo a turn</b> · Ctrl+B<br>Takes back the file changes of the last turn; Ctrl+F puts them back. Kept apart from your project and its git history.</td>
+</tr>
+<tr>
+<td><img src="share/media/think.png" alt="An opened thought above the agent's answer"><br><b>See them think</b> · Ctrl+O<br>Thinking is shown as it happens, then folds to one line. These are the programs' own summaries, not every thought.</td>
+<td><img src="share/media/tasks.png" alt="A list of four tasks, searched by typing"><br><b>Up to eight tasks at once</b> · Ctrl+N, Ctrl+P<br>A second task in a folder can have a git worktree of its own. Closed tasks are saved, and <code>capillary -c</code> goes on with the last one.</td>
+</tr>
+<tr>
+<td valign="top"><br><b>One setup for both</b> · F5<br>Skills, MCP servers and instructions (<code>CLAUDE.md</code>, <code>AGENTS.md</code>) that only one of them has are lent to the other for the session. Neither program's files are changed.</td>
+<td valign="top"><br><b>You stay in charge</b> · Shift+Tab<br>Read only, Ask, Auto-edit and Plan work for both agents. Type while an agent works to steer it, Esc to stop it, Ctrl+K to stop one helper.</td>
+</tr>
+</table>
+
+### Four colours of blood
+
+<img src="share/media/themes.png" width="800" alt="The same task in Arterial, Venous, Plasma and Clot">
+
+Arterial, Venous, Plasma and Clot. F2 goes to the next one.
+
+## Install
 
 You need Linux, git, and at least one of [Claude Code](https://claude.com/claude-code) and
-[Codex](https://developers.openai.com/codex), signed in. To build it you also need
-[Blood](https://github.com/anomalyco/blood) 0.0.28, `clang` and `lld`.
+[Codex](https://developers.openai.com/codex), signed in. To build it you also need [Blood](https://github.com/anomalyco/blood)
+0.0.28, Clang and LLD. On Fedora:
 
 ```sh
+sudo dnf install clang lld
+git clone https://github.com/ShashGreninja/capillary && cd capillary
 ./build.sh
-./install.sh        # puts it in ~/.local/bin and checks what is missing
-capillary           # in the folder you want to work in
+./install.sh            # for your user only; "./install.sh remove" undoes it
 ```
 
-`./install.sh remove` takes it out again and tells you where your saved tasks are.
+Then, in the folder you want to work in:
+
+```sh
+capillary
+```
+
+## Keys
+
+**?** shows this list inside Capillary. **F3** chooses the model and how hard it thinks.
+
+<details>
+<summary><b>All keys</b></summary>
+
+| Keys | |
+| --- | --- |
+| Enter | Send. While an agent works, add to what it is doing |
+| Shift+Enter, Ctrl+J | New line |
+| Esc | Stop the agent |
+| Ctrl+T | Give the task to the other agent |
+| Ctrl+N | Start another task in this folder |
+| Ctrl+P | All tasks, open and saved |
+| Ctrl+Left, Ctrl+Right | Go to the next open task |
+| F3 | Choose the model and how hard it thinks |
+| F4 | What the other agent will be told |
+| F5 | Plans, modes, skills, servers and instructions |
+| Ctrl+D | All changes in the project |
+| Ctrl+K | Helpers at work, to stop one |
+| Ctrl+G | Finish a copy: apply its changes or discard them |
+| / and @ | Commands and skills; files of the project |
+| Shift+Tab | Read only, Ask, Auto-edit, Plan |
+| Y, A, N | Answer: yes, always, no. Or type why not |
+| Ctrl+B, Ctrl+F | Undo the last turn's changes, or put them back |
+| Ctrl+O | Open or close all that agents did and thought; click for one |
+| PgUp, PgDn, wheel | Look back |
+| Up, Down | Things you said before |
+| F2 | Next theme |
+| ?, F1 | These keys. ? only while nothing is typed |
+| Ctrl+C | Clear what you typed; twice to leave |
+
+</details>
 
 ## Your subscriptions
 
@@ -60,7 +126,17 @@ other products to use API keys. Its terms do not clearly say what holds for a to
 your computer and drives the real program. If that worries you, set Claude Code up with an API key; Capillary
 works the same. This is not legal advice, and either company can change its terms.
 
-## Good to know
+## Known limits
+
+- Reaching a plan's limit is tested with recorded messages, not with a plan that really ran out.
+- Lent MCP servers are tested in both directions with a small server of our own. Servers reached over the network,
+  and those with a login, have not been tried.
+- macOS has not been tried. Windows is not supported.
+- Tested with Claude Code 2.1.358 and Codex 0.180.0. Codex calls its interface experimental, so an update may
+  break something here.
+
+<details>
+<summary><b>Good to know: modes, undo, trust, secrets and what is saved</b></summary>
 
 - **Modes are close, not the same.** Claude Code also follows your own allow rules, and Codex shuts commands in a
   sandbox. F5 shows what each mode means for each.
@@ -75,20 +151,10 @@ works the same. This is not legal advice, and either company can change its term
 - **What is saved** is in `~/.local/share/capillary`, which only you can read. It holds your conversations,
   including what commands printed.
 
-## Not proven
+</details>
 
-- Reaching a plan's limit is tested with recorded messages, not with a plan that really ran out.
-- Lent MCP servers are tested in both directions with a small server of our own. Servers reached over the network,
-  and those with a login, have not been tried.
-- macOS has not been tried. Windows is not supported.
-- Tested with Claude Code 2.1.358 and Codex 0.180.0. Codex calls its interface experimental, so an update may
-  break something here.
-
-## How fast it is
-
-[BENCHMARKS.md](BENCHMARKS.md) compares it with both programs' own interfaces, and says what the comparison does not show.
-
-## How it is built
+<details>
+<summary><b>How it is put together</b></summary>
 
 | | |
 |---|---|
@@ -100,6 +166,19 @@ works the same. This is not legal advice, and either company can change its term
 | `page`, `screen`, `sheets`, `theme` | Layout and drawing |
 | `main`, `desk` | Keys, and carrying out what `task` returns |
 
-There is no C and there are no scripts in the program itself. `blood test` runs the tests, which use no plan.
+There is no C and there are no scripts in the program itself.
 
-MIT licence.
+</details>
+
+## Tests
+
+```sh
+blood test                     # uses no plan
+```
+
+## Credits
+
+The sessions in the video and pictures are real, with the waits cut and the plan usage blanked. The video's music was made for it.
+Capillary is an independent project, not affiliated with Anthropic or OpenAI. Its sibling is [Artery](https://github.com/ShashGreninja/Artery), a web browser.
+
+[MIT](LICENSE)
