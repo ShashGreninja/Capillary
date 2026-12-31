@@ -46,6 +46,7 @@ pub struct Card {
     mode: capillary.task.Mode
     claude: Memory
     codex: Memory
+    shots: Vec<capillary.task.Shot>
 }
 
 /// How to bring back what one agent remembers.
@@ -57,7 +58,7 @@ priv fn memory(h: capillary.task.Half) -> Memory { .{ session: h.session.clone()
 pub fn card(t: capillary.task.Task, now: u64) -> Card {
     .{
         version: 1, id: t.id.clone(), title: t.title.clone(), folder: t.folder.clone(), changed: now, side: t.side, mode: t.mode,
-        claude: memory(t.claude), codex: memory(t.codex),
+        claude: memory(t.claude), codex: memory(t.codex), shots: t.shots.clone(),
     }
 }
 
@@ -119,6 +120,7 @@ pub fn open(c: Card, slot: u64) -> capillary.task.Task needs { std.sys.Env, std.
     t.mode = c.mode
     t.claude = recall(c.claude, entries.len())
     t.codex = recall(c.codex, entries.len())
+    for x in c.shots { if x.entry < entries.len() && !x.after.is_empty() { t.shots.push(x.clone()) } }
     t.talk = capillary.talk.Talk.of(move entries)
     // Whatever was going on when it was saved is over.
     t.talk.settle(.Claude)
@@ -128,4 +130,10 @@ pub fn open(c: Card, slot: u64) -> capillary.task.Task needs { std.sys.Env, std.
 
 priv fn recall(m: Memory, entries: u64) -> capillary.task.Half {
     .{ session: m.session.clone(), model: m.model.clone(), effort: m.effort.clone(), told: std.num.min(m.told, entries) }
+}
+
+/// Where the pictures of `project` for one task go, if it is a folder to take pictures of.
+pub fn album(id: str, project: str) -> Option<capillary.shots.Album> needs { std.sys.Env } {
+    if !is_id(id) || !capillary.shots.is_fit(project, std.sys.Env.var("HOME") ?? "/") { return .None }
+    .Some(.{ store: std.path.join(std.path.join(folder(), "shots"), id), project: project.clone() })
 }

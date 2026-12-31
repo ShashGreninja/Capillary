@@ -13,6 +13,7 @@ pub struct Screen {
     all_open: bool = false
     help: bool = false
     list: Option<List> = .None
+    undo: Option<Undo> = .None
     /// Things already said, for the Up key.
     past: Vec<str> = []
     past_at: u64 = 0
@@ -21,6 +22,9 @@ pub struct Screen {
     priv sheet: Sheet
     priv height: u64 = 0
 }
+
+/// What undoing a turn, or doing it again, would change. `clash` lists files changed since by someone else.
+pub struct Undo { back: bool, at: u64, title: str, now: str, to: str, files: Vec<str>, clash: Vec<str> }
 
 /// The list of tasks: those that are open, then those saved earlier.
 pub struct List { rows: Vec<Row>, query: tui.TextInputState, at: u64 = 0 }
@@ -194,7 +198,29 @@ pub fn draw(mut s: Screen, t: capillary.task.Task, others: str, trusted: bool, n
     }
     if !trusted { trust(t.folder, c, mut v) }
     else if s.help { help(c, mut v) }
+    else if s.undo is .Some(u) { undo(u, cols, rows, c, mut v) }
     else if s.list is .Some(l) { list(l, cols, rows, c, mut v) }
+}
+
+priv fn undo(u: Undo, cols: u64, rows: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    let width = std.num.clamp(cols, 24, 76) - 4
+    let inner = width - 6
+    let room = std.num.max(rows, 16) - 13
+    v.overlay("undo", tui.Overlay { background: c.raised, border_color: c.pulse, border: .Rounded, padding: tui.Insets.xy(2, 1), width: .Fixed(width.to_u16()) }) { v =>
+        v.text(if u.back { "Undo the changes of this turn?" } else { "Put the changes of this turn back?" }, foreground: c.text, background: c.raised, bold: true)
+        v.text(ui.tokens.fit(capillary.page.clean(u.title), inner, .Right), foreground: c.quiet, background: c.raised)
+        v.spacer(.Fill, .Fixed(1))
+        for i in 0..std.num.min(u.files.len(), room) {
+            let since = u.clash.contains(u.files[i])
+            let name = ui.tokens.fit(capillary.page.clean(u.files[i]), inner - 18, .Left)
+            v.text(if since { "$name  changed since" } else { name }, foreground: if since { c.pulse } else { c.text }, background: c.raised)
+        }
+        if u.files.len() > room { v.text("and ${u.files.len() - room} more", foreground: c.quiet, background: c.raised) }
+        v.spacer(.Fill, .Fixed(1))
+        if u.clash.len() > 0 { v.text("Changes made to the marked files since then will be lost.", foreground: c.pulse, background: c.raised, wrap: true) }
+        v.text("Files git ignores, and anything outside this folder, stay as they are.", foreground: c.quiet, background: c.raised, wrap: true)
+        v.text("Y  yes     N  no", foreground: c.text, background: c.raised)
+    }
 }
 
 priv fn list(l: List, cols: u64, rows: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
@@ -331,7 +357,7 @@ priv fn usage(allowances: Vec<capillary.event.Allowance>) -> str {
     s
 }
 
-pub const KEYS: [(str, str); 15] = [
+pub const KEYS: [(str, str); 16] = [
     ("Enter", "Send. While an agent works, add to what it is doing"),
     ("Shift+Enter, Ctrl+J", "New line"),
     ("Esc", "Stop the agent"),
@@ -341,6 +367,7 @@ pub const KEYS: [(str, str); 15] = [
     ("Ctrl+Left, Ctrl+Right", "Go to the next open task"),
     ("Shift+Tab", "Read only, Ask, Auto-edit"),
     ("Y, A, N", "Answer a question: yes, always, no"),
+    ("Ctrl+B, Ctrl+F", "Undo the last turn's changes, or put them back"),
     ("Ctrl+O", "Open or close everything the agents did; click for one"),
     ("PgUp, PgDn, wheel", "Look back"),
     ("Up, Down", "Things you said before"),

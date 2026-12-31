@@ -76,9 +76,10 @@ priv fn start() -> u8
     if code == 0 { 0 } else { 1 }
 }
 
-priv fn fresh(slot: u64, folder: str) -> capillary.task.Task needs { std.sys.Clock, std.sys.Random } {
+priv fn fresh(slot: u64, folder: str) -> capillary.task.Task needs { std.sys.Clock, std.sys.Random, std.sys.Env } {
     let t = capillary.task.Task.new(slot, folder)
     t.id = capillary.store.fresh_id()
+    t.album = capillary.store.album(t.id, folder)
     t
 }
 
@@ -171,11 +172,66 @@ priv fn choose(mut a: App, source: capillary.screen.Source) needs { std.sys.Env,
                     a.screen.hint = "That task's file cannot be read"
                     return
                 } }
+                t.album = capillary.store.album(t.id, t.folder)
                 put(mut a, move t)
                 return
             }
         }
     }
+}
+
+/// Works out what undoing the last turn would change, and asks. `back` is false for doing it again.
+priv fn look_back(mut a: App, back: bool) needs { std.sys.Process, std.sys.Fs } {
+    let t = a.tasks[a.at]
+    if t.busy() {
+        a.screen.hint = "Stop the agent first"
+        return
+    }
+    let which = t.turn_to(back)
+    let .Some(album) = a.tasks[a.at].album.clone() else {
+        a.screen.hint = "Turns cannot be undone in this folder"
+        return
+    }
+    let .Some(at) = which else {
+        a.screen.hint = if back { "Nothing to undo" } else { "Nothing to put back" }
+        return
+    }
+    let shot = a.tasks[a.at].shots[at].clone()
+    let (from, to) = if back { (shot.after.clone(), shot.before.clone()) } else { (shot.before.clone(), shot.after.clone()) }
+    if from.is_empty() || to.is_empty() {
+        a.screen.hint = "One moment: the picture of this turn is still being taken"
+        return
+    }
+    let found = try {
+        let now = capillary.shots.take(album)?
+        let files: Vec<str> = []
+        for c in capillary.shots.compare(album, from, to)? { files.push(c.1.clone()) }
+        let clash: Vec<str> = []
+        for c in capillary.shots.compare(album, from, now)? { if files.contains(c.1) { clash.push(c.1.clone()) } }
+        Option.Some((now, files, clash))
+    } catch { capillary.shots.Trouble.Failed { why } => {
+        a.screen.hint = "Cannot undo: $why"
+        Option<(str, Vec<str>, Vec<str>)>.None
+    } }
+    let .Some((now, files, clash)) = found else { return }
+    if files.len() == 0 {
+        a.tasks[a.at].shots[at].undone = back
+        a.screen.hint = "That turn changed no files"
+        return
+    }
+    let title = a.tasks[a.at].talk.entries[shot.entry].text.clone()
+    a.screen.undo = .Some(.{ back, at, title, now, to, files, clash })
+}
+
+priv fn go_back(mut a: App, u: capillary.screen.Undo) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(album) = a.tasks[a.at].album else { return }
+    try { capillary.shots.restore(album, u.now, u.to, u.files)? } catch { capillary.shots.Trouble.Failed { why } => {
+        a.tasks[a.at].talk.add(capillary.talk.note("Undoing stopped halfway: $why"))
+        return
+    } }
+    a.tasks[a.at].turned(u.at, u.back, u.files.len())
+    a.unsaved[a.at] = true
+    keep(mut a, a.at)
 }
 
 /// Keys while the list is open.
@@ -199,6 +255,7 @@ priv fn carry_out(move orders: Vec<capillary.task.Order>, jobs: std.sync.Channel
         match move o {
             .Start { job } => { let _ = jobs.send(move job) }
             .Say { line, text } => { let _ = posts[line].send(.Say { text }) }
+            .Shoot { line, album, start } => { let _ = posts[line].send(.Shoot { album, start }) }
             .Hang { line } => { let _ = posts[line].send(.Hang) }
         }
     }
@@ -232,6 +289,12 @@ priv fn take(mut a: App, w: capillary.link.Word, jobs: std.sync.Channel<capillar
             a.unsaved[line / 2] = true
             keep(mut a, line / 2)
             changed = true
+        }
+        .Shot { line, start, name, note } => {
+            a.tasks[line / 2].shot(start, name, note)
+            a.unsaved[line / 2] = true
+            if !start { keep(mut a, line / 2) }
+            changed = name.is_empty()
         }
         .Tick => changed = true,
         .Clicked { entry } => {
@@ -315,6 +378,12 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
         a.screen.help = false
         return .Redraw
     }
+    if a.screen.undo is .Some(_) {
+        if std.mem.take(mut a.screen.undo) is .Some(u) {
+            if code == 'y' { go_back(mut a, u) } else if code != 'n' && code != terminal.KEY_ESCAPE { a.screen.undo = .Some(u) }
+        }
+        return .Redraw
+    }
     if a.screen.list is .Some(_) {
         if std.mem.take(mut a.screen.list) is .Some(l) { press_in_list(mut a, move l, code, mods) }
         return .Redraw
@@ -337,6 +406,8 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
     else if code == terminal.KEY_F1 + 1 { a.screen.theme = (a.screen.theme + 1) % capillary.theme.NAMES.len() }
     else if ctrl && code == 't' { a.tasks[a.at].switch(mut orders) }
     else if ctrl && code == 'n' { begin(mut a) }
+    else if ctrl && code == 'b' { look_back(mut a, true) }
+    else if ctrl && code == 'f' { look_back(mut a, false) }
     else if ctrl && code == 'p' { open_list(mut a) }
     else if ctrl && a.tasks.len() > 1 && code == terminal.KEY_RIGHT { show(mut a, (a.at + 1) % a.tasks.len()) }
     else if ctrl && a.tasks.len() > 1 && code == terminal.KEY_LEFT { show(mut a, (a.at + a.tasks.len() - 1) % a.tasks.len()) }

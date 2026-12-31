@@ -167,3 +167,40 @@ test "stopping only speaks to an agent that works" {
     t.stop(mut stop)
     assert said(stop).contains("interrupt")
 }
+
+test "pictures are taken before the words are sent and after the turn" {
+    let t = Task.new(0, "/w")
+    t.album = .Some(.{ store: "/s", project: "/w" })
+    let orders: Vec<Order> = []
+    t.say("one", "", mut orders)
+    assert orders[1] is .Shoot { start: true, .. }
+    assert orders[2] is .Say { .. }
+    // Words that steer a running turn belong to it.
+    let more: Vec<Order> = []
+    t.say("two", "", mut more)
+    assert more.len() == 1
+    t.shot(true, "aa", "")
+    let end = hear_all(mut t, .Claude, [.TurnEnded { end: .Finished, note: "" }])
+    assert end[0] is .Shoot { start: false, .. }
+    t.shot(false, "bb", "")
+    assert t.shots == [.{ entry: 0, before: "aa", after: "bb" }]
+}
+
+test "undoing goes back one turn at a time, and the agent is told" {
+    let t = worked()
+    t.shots = [.{ entry: 0, before: "a", after: "b" }, .{ entry: 0, before: "b", after: "c" }]
+    assert t.turn_to(true) == .Some(1)
+    assert t.turn_to(false) == .None
+    t.turned(1, true, 2)
+    assert t.turn_to(true) == .Some(0)
+    assert t.turn_to(false) == .Some(1)
+    t.turned(0, true, 1)
+    assert t.turn_to(true) == .None
+    assert t.turn_to(false) == .Some(0)
+    let orders: Vec<Order> = []
+    t.say("next", "", mut orders)
+    assert said(orders).contains("has undone")
+    let more: Vec<Order> = []
+    t.say("after", "", mut more)
+    assert !said(more).contains("has undone")
+}

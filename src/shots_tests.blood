@@ -1,0 +1,63 @@
+namespace capillary.shots
+
+priv fn within(a: Album, name: str) -> str { std.path.join(a.project, name) }
+
+test "a turn is undone and redone without touching anything else" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let root = tmp.path().clone()
+        defer tmp.close()?
+        let a: Album = .{ store: std.path.join(root, "album"), project: std.path.join(root, "p") }
+        std.sys.Fs.make_dir_all(std.path.join(a.project, "sub dir"))?
+        std.sys.write_text(within(a, ".gitignore"), "secret\n")?
+        std.sys.write_text(within(a, "edited"), "one\n")?
+        std.sys.write_text(within(a, "sub dir/removed 漢"), "keep me\n")?
+        std.sys.write_text(within(a, "secret"), "s1")?
+        let before = take(a)?
+        std.sys.write_text(within(a, "edited"), "two\n")?
+        std.sys.write_text(within(a, "added"), "new\n")?
+        std.sys.Fs.remove(within(a, "sub dir/removed 漢"))?
+        std.sys.write_text(within(a, "secret"), "s2")?
+        let after = take(a)?
+        let changed: Vec<str> = []
+        for c in compare(a, before, after)? { changed.push(c.1.clone()) }
+        assert changed == ["added", "edited", "sub dir/removed 漢"]
+        // Something the user did after the turn, in a file the turn did not touch.
+        std.sys.write_text(within(a, "mine"), "mine\n")?
+        restore(a, take(a)?, before, changed)?
+        assert std.sys.Fs.read_text(within(a, "edited"))? == "one\n"
+        assert std.sys.Fs.read_text(within(a, "sub dir/removed 漢"))? == "keep me\n"
+        assert !std.sys.Fs.exists(within(a, "added"))?
+        assert std.sys.Fs.read_text(within(a, "mine"))? == "mine\n"
+        assert std.sys.Fs.read_text(within(a, "secret"))? == "s2"
+        restore(a, take(a)?, after, changed)?
+        assert std.sys.Fs.read_text(within(a, "edited"))? == "two\n"
+        assert std.sys.Fs.read_text(within(a, "added"))? == "new\n"
+        assert !std.sys.Fs.exists(within(a, "sub dir/removed 漢"))?
+    }
+}
+
+test "the project's own repository is left alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let root = tmp.path().clone()
+        defer tmp.close()?
+        let a: Album = .{ store: std.path.join(root, "album"), project: std.path.join(root, "p") }
+        std.sys.Fs.make_dir_all(a.project)?
+        let init = std.sys.command("git")
+        for x in ["init", "--quiet"] { std.sys.arg(mut init, x) }
+        std.sys.in_dir(mut init, a.project)
+        let _ = std.sys.Process.run(init)?
+        std.sys.write_text(std.path.join(a.project, "f"), "x")?
+        let _ = take(a)?
+        assert !std.sys.Fs.exists(std.path.join(a.project, ".git/index"))?
+        assert std.sys.Fs.exists(std.path.join(a.store, "objects/info/alternates"))?
+    }
+}
+
+test "a home folder or disk is no project" {
+    assert is_fit("/home/me/work", "/home/me")
+    assert !is_fit("/home/me", "/home/me")
+    assert !is_fit("/home", "/home/me")
+    assert !is_fit("/", "/home/me")
+}

@@ -9,13 +9,14 @@ pub const LINES: u64 = 16
 @derive(Eq, Show)
 pub struct Job { line: u64, program: str, args: Vec<str>, cwd: str, first: str }
 
-/// Something for a running program: a line to say to it, or the wish that it ends.
-pub enum Post { Say { text: str }, Hang }
+/// Something for a running program: a line to say to it, or the wish that it ends. `Shoot` takes a
+/// picture of the project first, so that whatever is said next cannot change a file before it.
+pub enum Post { Say { text: str }, Shoot { album: capillary.shots.Album, start: bool }, Hang }
 
 /// What a worker reports. Clicks, and the ticks that turn the
 /// mark of a working agent, take the same way to the main loop, since it waits on one channel.
 @derive(Eq, Show)
-pub enum Word { Said { line: u64, text: str }, Ended { line: u64, note: str }, Clicked { entry: u64 }, Tick }
+pub enum Word { Said { line: u64, text: str }, Ended { line: u64, note: str }, Shot { line: u64, start: bool, name: str, note: str }, Clicked { entry: u64 }, Tick }
 
 /// While a program is busy, the wait for its next words. A line to say waits at most this long.
 priv const BUSY_NS: u64 = 8_000_000
@@ -28,7 +29,7 @@ priv const LONGEST: u64 = 64 * 1024 * 1024
 
 /// Takes jobs until `jobs` closes. `tell` must not block for long.
 pub fn work(jobs: std.sync.Channel<Job>, posts: Vec<std.sync.Channel<Post>>, words: std.sync.Channel<Word>, waker: terminal.Waker)
-    needs { std.sys.Process, terminal.TermWakeSys }
+    needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys }
 {
     while true {
         let job = jobs.recv() catch { _ => return }
@@ -63,7 +64,7 @@ pub fn tick(starts: std.sync.Channel<bool>, busy: std.sync.Atomic<bool>, words: 
 
 /// Runs one program to its end. The result is empty when it was asked to end or ended well.
 priv fn run(job: Job, posts: std.sync.Channel<Post>, words: std.sync.Channel<Word>, waker: terminal.Waker) -> str
-    needs { std.sys.Process, terminal.TermWakeSys } fails { std.sys.IoError }
+    needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } fails { std.sys.IoError }
 {
     let cmd = std.sys.command(job.program)
     for a in job.args { std.sys.arg(mut cmd, a) }
@@ -82,6 +83,13 @@ priv fn run(job: Job, posts: std.sync.Channel<Post>, words: std.sync.Channel<Wor
             match p {
                 .Say { text } => {
                     child.write_all(text) catch { _ => lost = true }
+                    quiet = 0
+                    continue
+                }
+                .Shoot { album, start } => {
+                    let (name, note) = try { (capillary.shots.take(album)?, "") } catch { capillary.shots.Trouble.Failed { why } => ("", why.clone()) }
+                    let _ = words.send(.Shot { line: job.line, start, name, note })
+                    let _ = waker.wake()
                     quiet = 0
                     continue
                 }

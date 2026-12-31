@@ -3,7 +3,7 @@ namespace capillary.link
 
 /// Runs one job on a worker, passing on `say` first, and returns everything it reported.
 priv fn session(job: Job, say: Vec<str>, hang: bool) -> Vec<Word>
-    needs { std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc }
+    needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc }
 {
     let jobs = std.sync.Channel.new<Job>(4)
     let words = std.sync.Channel.unbounded<Word>()

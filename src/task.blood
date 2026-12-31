@@ -25,6 +25,7 @@ priv fn Mode.codex(m: Mode) -> (str, str) {
 pub enum Order {
     Start { job: capillary.link.Job },
     Say { line: u64, text: str },
+    Shoot { line: u64, album: capillary.shots.Album, start: bool },
     Hang { line: u64 },
 }
 
@@ -47,6 +48,10 @@ pub struct Half {
     asked: u64 = 10
 }
 
+/// The project before and after one turn. `entry` is what the user said to begin it.
+@derive(Eq, Show, std.Json)
+pub struct Shot { entry: u64, before: str = "", after: str = "", undone: bool = false }
+
 pub struct Question { side: capillary.event.Side, ask: capillary.event.Ask }
 
 pub struct Task {
@@ -66,6 +71,11 @@ pub struct Task {
     offer: bool = false
     /// What the user has allowed for the rest of the session.
     trusted: Vec<str> = []
+    /// Where pictures for undoing go. None when this folder is not one to take pictures of.
+    album: Option<capillary.shots.Album> = .None
+    shots: Vec<Shot> = []
+    /// What the agent must know before the next words, because it cannot have noticed.
+    aside: str = ""
 }
 
 pub fn Task.new(slot: u64, folder: str) -> Task { .{ slot, folder: folder.clone(), talk: capillary.talk.Talk.new() } }
@@ -99,12 +109,21 @@ pub fn Task.say(mut t: Task, text: str, changes: str, mut orders: Vec<Order>) {
         let brief = capillary.handoff.write(t.talk.entries.view_of()[told..t.talk.entries.len()], side.other(), changes, capillary.handoff.BUDGET)
         "$brief$text"
     } else { text.clone() }
+    if !t.aside.is_empty() {
+        whole = "${t.aside}\n\n$whole"
+        t.aside = ""
+    }
     if t.title.is_empty() { t.title = first_line(text) }
+    let begins = !t.half(side).busy
     t.offer = false
     t.talk.add(capillary.talk.you(text))
     let entries = t.talk.entries.len()
     match side { .Claude => t.claude.told = entries, .Codex => t.codex.told = entries }
     t.wake(side, mut orders)
+    if begins && t.album is .Some(album) {
+        t.shots.push(.{ entry: entries - 1 })
+        orders.push(.Shoot { line: line_of(t.slot, side), album: album.clone(), start: true })
+    }
     match side {
         .Claude => {
             orders.push(.Say { line: line_of(t.slot, .Claude), text: capillary.claude.say(whole) })
@@ -250,7 +269,38 @@ priv fn Task.turn_over(mut t: Task, side: capillary.event.Side, end: capillary.e
             t.offer = side == t.side
         }
     }
+    if t.album is .Some(album) { orders.push(.Shoot { line: line_of(t.slot, side), album: album.clone(), start: false }) }
     if side == .Codex && end != .LimitReached { t.flush_codex(mut orders) }
+}
+
+/// A picture was taken. Without a name there is none, and `note` says why.
+pub fn Task.shot(mut t: Task, start: bool, name: str, note: str) {
+    let n = t.shots.len()
+    if n == 0 { return }
+    if name.is_empty() {
+        if start { t.shots.truncate(n - 1) }
+        t.album = .None
+        t.talk.add(capillary.talk.note("Turns can no longer be undone here: $note"))
+    } else if start { t.shots[n - 1].before = name.clone() } else { t.shots[n - 1].after = name.clone() }
+}
+
+/// The turn that would be undone now, or done again: the last that still stands, or the first that was undone.
+pub fn Task.turn_to(t: Task, undo: bool) -> Option<u64> {
+    let first_undone = t.shots.len()
+    while first_undone > 0 && t.shots[first_undone - 1].undone { first_undone -= 1 }
+    if !undo { return if first_undone < t.shots.len() { .Some(first_undone) } else { .None } }
+    if first_undone == 0 { .None } else { .Some(first_undone - 1) }
+}
+
+/// Notes that a turn's changes were taken back or put back, for the reader and for the agents.
+pub fn Task.turned(mut t: Task, at: u64, undo: bool, files: u64) {
+    t.shots[at].undone = undo
+    let what = first_line(t.talk.entries[t.shots[at].entry].text)
+    let count = if files == 1 { "1 file" } else { "$files files" }
+    t.talk.add(capillary.talk.note("${if undo { "Undone" } else { "Done again" }}: $count from “$what”"))
+    if !t.aside.is_empty() { t.aside.push("\n") }
+    t.aside.push(if undo { "Note: the user has undone the file changes made after they said \"$what\". Read files again before relying on them." }
+        else { "Note: the user has put back the file changes made after they said \"$what\"." })
 }
 
 /// The program behind `side` is gone. `note` says why, or is empty when that was wanted.

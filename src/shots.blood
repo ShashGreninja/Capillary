@@ -1,0 +1,98 @@
+/// Pictures of a project's files, taken before and after each turn so that a turn can be undone.
+/// They live in a git repository of Capillary's own, one for each task, far from the project's.
+/// What the project's `.gitignore` leaves out is not in them.
+namespace capillary.shots
+
+/// Where a task's pictures are, and which project they show.
+@derive(Eq, Show)
+pub struct Album { store: str, project: str }
+
+@derive(Eq, Show)
+pub enum Trouble { Failed { why: str } }
+
+/// Large folders that hardly ever belong in a picture, for projects without a `.gitignore`.
+priv const LEFT_OUT: str = "node_modules/\n.venv/\nvenv/\n__pycache__/\ntarget/\n.cache/\n.gradle/\n"
+
+priv const PATIENCE_NS: u64 = 20_000_000_000
+
+priv fn git(a: Album, args: [str]) -> str needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "--git-dir=${a.store}")
+    std.sys.arg(mut cmd, "--work-tree=${a.project}")
+    for x in ["-c", "core.autocrlf=false", "-c", "core.quotePath=false", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"] { std.sys.arg(mut cmd, x) }
+    for x in args { std.sys.arg(mut cmd, x) }
+    std.sys.in_dir(mut cmd, a.project)
+    std.sys.timeout(mut cmd, PATIENCE_NS)
+    let out = std.sys.Process.run_status(cmd) catch { _ => fail .Failed { why: "git could not be run" } }
+    let well = match out.status { .Code { code } => code == 0, _ => false }
+    if !well { fail .Failed { why: capillary.talk.shorten(out.stderr.trim(), 200) } }
+    out.stdout
+}
+
+/// Whether pictures of `project` make sense at all: not of a whole home folder or disk.
+pub fn is_fit(project: str, home: str) -> bool { project != "/" && project != home && !home.starts_with("$project/") }
+
+/// Takes a picture and returns its name.
+pub fn take(a: Album) -> str needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let there = std.sys.Fs.exists(std.path.join(a.store, "HEAD")) catch { _ => false }
+    if !there { prepare(a)? }
+    let _ = git(a, ["add", "--all", "--ignore-errors", "."])?
+    git(a, ["write-tree"])?.trim()
+}
+
+priv fn prepare(a: Album) needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.make_dir_all(a.store) catch { _ => fail .Failed { why: "no place for pictures" } }
+    let _ = git(a, ["init", "--quiet"])?
+    let info = std.path.join(a.store, "info")
+    std.sys.Fs.make_dir_all(info) catch { _ => {} }
+    std.sys.write_text(std.path.join(info, "exclude"), LEFT_OUT) catch { _ => {} }
+    // Files the project's own repository already holds need not be stored twice.
+    let cmd = std.sys.command("git")
+    for x in ["rev-parse", "--path-format=absolute", "--git-path", "objects"] { std.sys.arg(mut cmd, x) }
+    std.sys.in_dir(mut cmd, a.project)
+    let own = std.sys.Process.run_status(cmd) catch { _ => return }
+    let path = own.stdout.trim()
+    if path.starts_with("/") {
+        let more = std.path.join(a.store, "objects/info")
+        std.sys.Fs.make_dir_all(more) catch { _ => {} }
+        std.sys.write_text(std.path.join(more, "alternates"), "$path\n") catch { _ => {} }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Change { Added, Removed, Edited }
+
+/// The files that differ between two pictures, seen from the first.
+pub fn compare(a: Album, from: str, to: str) -> Vec<(Change, str)> needs { std.sys.Process } fails { Trouble } {
+    let parts = git(a, ["diff-tree", "-r", "-z", "--no-renames", "--name-status", from.clone(), to.clone()])?.split("\u{0}")
+    let out: Vec<(Change, str)> = []
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let change: Change = match parts[i] { "A" => .Added, "D" => .Removed, _ => .Edited }
+        out.push((change, parts[i + 1].clone()))
+        i += 2
+    }
+    out
+}
+
+/// Makes the files in `paths` what they are in the picture `to`. Nothing else is touched.
+/// `now` must be a picture of the present, so that this can itself be undone.
+pub fn restore(a: Album, now: str, to: str, paths: Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let gone: Vec<str> = []
+    let back: Vec<str> = []
+    for c in compare(a, to, now)? {
+        if !paths.contains(c.1) { continue }
+        if c.0 == .Added { gone.push(c.1.clone()) } else { back.push(c.1.clone()) }
+    }
+    let _ = git(a, ["read-tree", to.clone()])?
+    // In pieces, since a command line holds only so much.
+    let at: u64 = 0
+    while at < back.len() {
+        let args: Vec<str> = ["checkout-index", "--force", "--"]
+        let end = std.num.min(at + 200, back.len())
+        for i in at..end { args.push(back[i].clone()) }
+        let _ = git(a, args.view_of())?
+        at = end
+    }
+    for p in gone { std.sys.Fs.remove(std.path.join(a.project, p)) catch { _ => fail .Failed { why: "could not remove $p" } } }
+}
