@@ -1,0 +1,284 @@
+/// Draws a task, and keeps what only the reader cares about: how far up they have scrolled and
+/// which deeds they have opened.
+namespace capillary.screen
+
+/// The lines of each entry, laid out once and again only when the entry or the width changes.
+priv struct Sheet { width: u64, lines: Vec<Vec<capillary.page.Line>>, revs: Vec<u64>, open: Vec<bool> }
+
+pub struct Screen {
+    input: tui.TextInputState
+    theme: u64 = 0
+    /// Lines between the end of the conversation and the bottom of the screen. 0 follows new words.
+    up: u64 = 0
+    all_open: bool = false
+    help: bool = false
+    /// Things already said, for the Up key.
+    past: Vec<str> = []
+    past_at: u64 = 0
+    /// One line about what just happened, until the next key.
+    hint: str = ""
+    priv sheet: Sheet
+    priv height: u64 = 0
+}
+
+pub fn Screen.new() -> Screen {
+    .{ input: tui.TextInputState.multiline(), sheet: .{ width: 0, lines: [], revs: [], open: [] } }
+}
+
+/// Lines longer than this are hard to read, however wide the window is.
+priv const WIDEST: u64 = 110
+
+/// Opens or closes everything the agents did.
+pub fn Screen.fold(mut s: Screen) {
+    s.all_open = !s.all_open
+    s.sheet.revs.clear()
+    s.sheet.lines.clear()
+    s.sheet.open.clear()
+}
+
+pub fn Screen.scroll(mut s: Screen, lines: i64) {
+    if lines > 0 { s.up += lines.to_u64() } else { s.up -= std.num.min(s.up, (-lines).to_u64()) }
+}
+
+pub fn Screen.page(s: Screen) -> i64 { std.num.max(s.height, 3).to_i64() - 2 }
+
+/// Turns one entry open or closed.
+pub fn Screen.toggle(mut s: Screen, entry: u64) {
+    if entry >= s.sheet.open.len() { return }
+    s.sheet.open[entry] = !s.sheet.open[entry]
+    s.sheet.revs[entry] = std.u64.MAX
+}
+
+priv fn Screen.lay_out(mut s: Screen, talk: capillary.talk.Talk, width: u64) {
+    if s.sheet.width != width {
+        s.sheet.width = width
+        for i in 0..s.sheet.revs.len() { s.sheet.revs[i] = std.u64.MAX }
+    }
+    let n = talk.entries.len()
+    s.sheet.lines.truncate(n)
+    s.sheet.revs.truncate(n)
+    s.sheet.open.truncate(n)
+    for i in 0..n {
+        if i == s.sheet.lines.len() {
+            s.sheet.lines.push([])
+            s.sheet.revs.push(std.u64.MAX)
+            s.sheet.open.push(s.all_open)
+        }
+        if s.sheet.revs[i] == talk.revs[i] { continue }
+        let lines: Vec<capillary.page.Line> = []
+        entry(talk.entries[i], s.sheet.open[i], width, mut lines)
+        let before = s.sheet.lines[i].len()
+        // Someone reading further up stays where they are while new lines arrive below.
+        if s.up > 0 && lines.len() > before { s.up += lines.len() - before }
+        s.sheet.lines[i] = lines
+        s.sheet.revs[i] = talk.revs[i]
+    }
+}
+
+priv fn run(text: str, ink: capillary.page.Ink, bold: bool) -> capillary.page.Run { .{ text: text.clone(), look: .{ ink, bold } } }
+
+/// The lines of one entry, with the empty line that sets it apart.
+priv fn entry(e: capillary.talk.Entry, open: bool, width: u64, mut out: Vec<capillary.page.Line>) {
+    match e.kind {
+        .You => {
+            out.push(.{ runs: [] })
+            capillary.page.text(e.text, width, .{ bold: true }, "▌ ", mut out)
+        }
+        .Reply => {
+            if e.text.trim().is_empty() { return }
+            out.push(.{ runs: [] })
+            if e.within.is_empty() { capillary.page.markdown(e.text, width, mut out) }
+            else { capillary.page.text(e.text.trim(), width, .{ ink: .Quiet }, "    │ ", mut out) }
+        }
+        .Deed => deed(e, open, width, mut out),
+        .Note => {
+            out.push(.{ runs: [] })
+            capillary.page.text(e.text, width, .{ ink: .Quiet, italic: true }, "", mut out)
+        }
+        .Switch => {
+            out.push(.{ runs: [] })
+            out.push(.{ runs: [run("── ", .Quiet, false), run(e.side.title(), .Accent, true), run(" has the task ──", .Quiet, false)] })
+        }
+    }
+}
+
+priv fn deed(e: capillary.talk.Entry, open: bool, width: u64, mut out: Vec<capillary.page.Line>) {
+    let (mark, ink): (str, capillary.page.Ink) = match e.state {
+        .Going => ("◌", .Accent), .Well => ("✓", .Added), .Badly => ("✗", .Removed), .Stopped => ("–", .Quiet),
+    }
+    let indent = if e.within.is_empty() { "" } else { "    " }
+    let target = capillary.page.clean(e.act.target.trim().split("\n")[0])
+    let verb = capillary.page.clean(e.act.verb)
+    let used = indent.len() + 3 + verb.str_width()
+    let room = if width > used + 6 { width - used } else { 6 }
+    out.push(.{ runs: [
+        run("$indent$mark ", ink, false), run("$verb ", .Plain, false), run(ui.tokens.fit(target, room, .Middle), .Quiet, false),
+    ] })
+    if !open { return }
+    let margin = "$indent  │ "
+    if e.act.verb == "Edit" { capillary.page.diff(e.act.detail, width, margin, mut out) }
+    else {
+        if e.act.target.contains("\n") { capillary.page.text(e.act.target, width, .{ ink: .Code }, margin, mut out) }
+        if !e.act.detail.is_empty() { capillary.page.text(e.act.detail, width, .{ ink: .Quiet }, margin, mut out) }
+    }
+    if !e.text.trim().is_empty() && e.act.verb != "Edit" { capillary.page.text(e.text.trim(), width, .{}, margin, mut out) }
+}
+
+priv fn Theme.ink(t: capillary.theme.Theme, i: capillary.page.Ink) -> ui.tokens.PackedColor {
+    match i { .Plain => t.text, .Quiet => t.quiet, .Accent => t.pulse, .Code => t.code, .Added => t.added, .Removed => t.removed }
+}
+
+/// Draws everything. `clock` is in nanoseconds and only moves the mark of a working agent.
+pub fn draw(mut s: Screen, t: capillary.task.Task, trusted: bool, now: u64, mut v: tui.View<capillary.link.Word>) {
+    let c = capillary.theme.get(s.theme)
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let input_rows = std.num.clamp(s.input.line_count(), 1, std.num.max(rows / 3, 1))
+    let ask_rows: u64 = if t.questions.len() > 0 { 4 } else if t.offer { 2 } else { 0 }
+    let fixed = input_rows + 2 + 1 + ask_rows
+    let height = if rows > fixed + 1 { rows - fixed } else { 1 }
+    s.height = height
+    let width = std.num.min(if cols > 6 { cols - 4 } else { 2 }, WIDEST)
+    s.lay_out(t.talk, width)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: c.ground }) { v =>
+        transcript(mut s, t, height, c, mut v)
+        if t.questions.len() > 0 { question(t.questions[0], t.questions.len(), cols, c, mut v) }
+        else if t.offer { offer(t, c, mut v) }
+        s.input.sync_scroll(std.num.max(cols, 8).to_u16() - 6, input_rows.to_u16())
+        v.box(tui.Box { width: .Fill, height: .Fixed((input_rows + 2).to_u16()), background: c.field, padding: tui.Insets.xy(2, 1) }) { v =>
+            tui.text_input(mut v, "say", mut s.input, if t.busy() { "Add to this while ${t.side.title()} works…" } else { "What should ${t.side.title()} do?" },
+                foreground: c.text, background: c.field, placeholder_color: c.quiet, height: .Fixed(input_rows.to_u16()))
+        }
+        status(s, t, now, cols, c, mut v)
+    }
+    if !trusted { trust(t.folder, c, mut v) } else if s.help { help(c, mut v) }
+}
+
+/// Claude Code does not ask this itself when another program runs it, so it is asked here for both.
+priv fn trust(folder: str, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    v.overlay("trust", tui.Overlay { background: c.raised, border_color: c.pulse, border: .Rounded, padding: tui.Insets.xy(2, 1), max_width: 70 }) { v =>
+        v.text("Do you trust this folder?", foreground: c.text, background: c.raised, bold: true)
+        v.text_untrusted(folder, foreground: c.pulse, background: c.raised)
+        v.spacer(.Fill, .Fixed(1))
+        v.text("Agents read what is in it, and its settings can make them run programs. Only go on if you know where its files come from.", foreground: c.quiet, background: c.raised, wrap: true)
+        v.spacer(.Fill, .Fixed(1))
+        v.text("Y  yes, from now on     N  no, leave", foreground: c.text, background: c.raised)
+    }
+}
+
+priv fn transcript(mut s: Screen, t: capillary.task.Task, height: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    let total: u64 = 0
+    for l in s.sheet.lines { total += l.len() }
+    s.up = std.num.min(s.up, if total > height { total - height } else { 0 })
+    // The entries from `first` on cover the screen. `skip` lines of the first are above it.
+    let need = height + s.up
+    let first = s.sheet.lines.len()
+    let have: u64 = 0
+    while first > 0 && have < need {
+        first -= 1
+        have += s.sheet.lines[first].len()
+    }
+    let skip = if have > need { have - need } else { 0 }
+    v.col(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), background: c.ground, padding: tui.Insets.x(2), clip: true }) { v =>
+        if total == 0 {
+            welcome(t, height, c, mut v)
+            return
+        }
+        let left = height
+        for i in first..s.sheet.lines.len() {
+            let from = if i == first { skip } else { 0 }
+            let n = s.sheet.lines[i].len()
+            let is_deed = t.talk.entries[i].kind == .Deed
+            for k in from..n {
+                if left == 0 { return }
+                left -= 1
+                v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: c.ground }) { v =>
+                    for r in s.sheet.lines[i][k].runs {
+                        v.span(r.text, tui.Style { foreground: Theme.ink(c, r.look.ink), background: c.ground, bold: r.look.bold, italic: r.look.italic, underline: r.look.link })
+                    }
+                }
+                if is_deed && k == 0 { v.on_click(.Clicked { entry: i }) }
+            }
+        }
+    }
+}
+
+priv fn welcome(t: capillary.task.Task, height: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    v.spacer(.Fill, .Fixed((height / 3).to_u16()))
+    v.text("c a p i l l a r y", foreground: c.text, background: c.ground)
+    v.text("━━━", foreground: c.pulse, background: c.ground)
+    v.spacer(.Fill, .Fixed(1))
+    v.text_untrusted(t.folder, foreground: c.quiet, background: c.ground)
+    v.text("Ctrl+T changes who works. F1 shows all keys.", foreground: c.quiet, background: c.ground)
+}
+
+priv fn question(q: capillary.task.Question, count: u64, cols: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    v.col(tui.Box { width: .Fill, height: .Fixed(4), background: c.raised, padding: tui.Insets.x(2) }) { v =>
+        let more = if count > 1 { "  (${count - 1} more after this)" } else { "" }
+        v.text("${q.side.title()} asks to ${std.text.ascii_lower_str(capillary.page.clean(q.ask.verb))}:$more", foreground: c.pulse, background: c.raised, bold: true)
+        let target = capillary.page.clean(q.ask.target.replace("\n", " ⏎ "))
+        v.text(ui.tokens.fit(if target.is_empty() { "(files listed above)" } else { target }, std.num.max(cols, 12) - 4, .Middle), foreground: c.text, background: c.raised)
+        v.text(ui.tokens.fit(capillary.page.clean(q.ask.detail.split("\n")[0]), std.num.max(cols, 12) - 4, .Right), foreground: c.quiet, background: c.raised)
+        let always = match q.ask.verb { "Edit" | "Write" => "all edits this session", "Run" => "this command this session", _ => "this tool this session" }
+        v.text("Y  yes     A  $always     N  no", foreground: c.text, background: c.raised)
+    }
+}
+
+priv fn offer(t: capillary.task.Task, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    v.col(tui.Box { width: .Fill, height: .Fixed(2), background: c.raised, padding: tui.Insets.x(2) }) { v =>
+        v.text("${t.side.title()} cannot go on for now. ${t.side.other().title()} can take over with everything done so far.", foreground: c.pulse, background: c.raised, bold: true)
+        v.text("Enter  hand it over     or keep typing to wait", foreground: c.text, background: c.raised)
+    }
+}
+
+priv fn status(s: Screen, t: capillary.task.Task, now: u64, cols: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    let h = t.half(t.side)
+    let mark = if h.busy { tui.kit.spinner_glyph(now / 90_000_000) } else { "●" }
+    let left = " ${t.side.title()}"
+    if !h.model.is_empty() { left.push(" · ${capillary.page.clean(h.model)}") }
+    left.push(" · ${t.mode.title()}")
+    let right = if !s.hint.is_empty() { s.hint.clone() } else if s.up > 0 { "${s.up} lines below · End" } else { usage(h.allowances) }
+    let room = if cols > left.str_width() + 8 { cols - left.str_width() - 8 } else { 0 }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: c.ground, padding: tui.Insets.x(2), justify: .SpaceBetween }) { v =>
+        v.rich(tui.TextOptions { background: c.ground }) { v =>
+            v.span(mark, tui.Style { foreground: c.pulse, background: c.ground })
+            v.span(left, tui.Style { foreground: c.text, background: c.ground })
+        }
+        v.text(ui.tokens.fit(right, room, .Right), foreground: c.quiet, background: c.ground)
+    }
+}
+
+priv fn usage(allowances: Vec<capillary.event.Allowance>) -> str {
+    let s = ""
+    for a in allowances {
+        if !s.is_empty() { s.push(" · ") }
+        s.push("${a.name} ${a.percent}% used")
+    }
+    s
+}
+
+pub const KEYS: [(str, str); 12] = [
+    ("Enter", "Send. While an agent works, add to what it is doing"),
+    ("Shift+Enter, Ctrl+J", "New line"),
+    ("Esc", "Stop the agent"),
+    ("Ctrl+T", "Give the task to the other agent"),
+    ("Shift+Tab", "Read only, Ask, Auto-edit"),
+    ("Y, A, N", "Answer a question: yes, always, no"),
+    ("Ctrl+O", "Open or close everything the agents did; click for one"),
+    ("PgUp, PgDn, wheel", "Look back"),
+    ("Up, Down", "Things you said before"),
+    ("F2", "Next theme"),
+    ("F1", "These keys"),
+    ("Ctrl+C", "Clear what you typed; twice to leave"),
+]
+
+priv fn help(c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    v.overlay("help", tui.Overlay { background: c.raised, border_color: c.line, border: .Rounded, padding: tui.Insets.xy(2, 1) }) { v =>
+        for k in KEYS {
+            v.row(tui.Box { background: c.raised, gap: 2 }) { v =>
+                v.text(k.0, foreground: c.pulse, background: c.raised, width: .Fixed(20))
+                v.text(k.1, foreground: c.text, background: c.raised)
+            }
+        }
+    }
+}

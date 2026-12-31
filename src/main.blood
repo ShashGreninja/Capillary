@@ -1,3 +1,222 @@
+/// Capillary: one terminal for Claude Code and Codex. This file joins the parts: keys and the
+/// agents' words come in, `capillary.task` decides, and the resulting orders are carried out here.
 namespace capillary
 
-pub fn main() -> u8 { 0 }
+priv struct App {
+    screen: capillary.screen.Screen
+    tasks: Vec<capillary.task.Task>
+    at: u64 = 0
+    trusted: bool
+    leaving: bool = false
+}
+
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+    } { start() }
+}
+
+priv fn start() -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+    }
+{
+    let here = std.sys.Fs.resolve(".") catch { _ => {
+        std.sys.Stdio.eprintln("capillary: this folder cannot be read.")
+        return 1
+    } }
+    let app: App = .{ screen: capillary.screen.Screen.new(), tasks: [capillary.task.Task.new(0, here)], trusted: capillary.store.is_trusted(here) }
+    let jobs = std.sync.Channel.unbounded<capillary.link.Job>()
+    let words = std.sync.Channel.unbounded<capillary.link.Word>()
+    let posts: Vec<std.sync.Channel<capillary.link.Post>> = Vec.new_linear()
+    for _ in 0..capillary.link.LINES { posts.push_linear(std.sync.Channel.unbounded<capillary.link.Post>()) }
+    let bell = terminal.WakeChannel.open()
+    let waker = bell.waker()
+    let config: tui.RunConfig = .{ title: "capillary" }
+    let rt = tui.Runtime.new<capillary.link.Word>(80, 24, .Dark, terminal.caps_from_env(), config)
+    let code: i32 = 0
+    scope {
+        let team = Vec.new_linear()
+        for _ in 0..capillary.link.LINES { team.push_linear(fork { capillary.link.work(jobs, posts, words, waker) }) }
+        code = tui.run(mut rt, mut app, config, bell, words,
+            { a, v => capillary.screen.draw(mut a.screen, a.tasks[a.at], a.trusted, v.now(), mut v) },
+            { a, move w => take(mut a, w, jobs, posts) },
+            { a, e, bytes => key(mut a, e, bytes, jobs, posts) })
+        for p in posts { let _ = p.send(.Hang) }
+        jobs.close()
+        team.drain_with { move w => { let _ = w.join() } }
+    }
+    bell.close()
+    jobs.release()
+    words.release()
+    posts.drain_with { move p => p.release() }
+    if code == 0 { 0 } else { 1 }
+}
+
+/// Does what a task asked for.
+priv fn carry_out(move orders: Vec<capillary.task.Order>, jobs: std.sync.Channel<capillary.link.Job>, posts: Vec<std.sync.Channel<capillary.link.Post>>) {
+    for o in move orders {
+        match move o {
+            .Start { job } => { let _ = jobs.send(move job) }
+            .Say { line, text } => { let _ = posts[line].send(.Say { text }) }
+            .Hang { line } => { let _ = posts[line].send(.Hang) }
+        }
+    }
+}
+
+/// Takes in what a worker reported, or a click.
+priv fn take(mut a: App, w: capillary.link.Word, jobs: std.sync.Channel<capillary.link.Job>, posts: Vec<std.sync.Channel<capillary.link.Post>>) -> tui.Action {
+    let orders: Vec<capillary.task.Order> = []
+    let changed = false
+    match w {
+        .Said { line, text } => {
+            let side = capillary.task.side_of(line)
+            let events: Vec<capillary.event.Event> = []
+            match side {
+                .Claude => capillary.claude.read(text, mut events) catch { _ => {} },
+                .Codex => capillary.codex.read(text, mut events) catch { _ => {} },
+            }
+            for e in events { if a.tasks[line / 2].hear(side, e, mut orders) { changed = true } }
+        }
+        .Ended { line, note } => {
+            a.tasks[line / 2].lost(capillary.task.side_of(line), note)
+            changed = true
+        }
+        .Clicked { entry } => {
+            a.screen.toggle(entry)
+            changed = true
+        }
+    }
+    carry_out(move orders, jobs, posts)
+    if changed { .Redraw } else { .None }
+}
+
+/// The project's changes, for a handoff. Empty outside a git repository.
+priv fn changes(folder: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in ["--no-optional-locks", "diff", "HEAD", "--no-color", "--no-ext-diff", "--stat", "--patch"] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, folder)
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    out.stdout
+}
+
+priv fn send(mut a: App, text: str, mut orders: Vec<capillary.task.Order>) needs { std.sys.Process } {
+    let diff = if a.tasks[a.at].behind() { changes(a.tasks[a.at].folder) } else { "" }
+    a.tasks[a.at].say(text, diff, mut orders)
+    a.screen.past.push(text.clone())
+    a.screen.past_at = a.screen.past.len()
+    a.screen.input.clear()
+    a.screen.up = 0
+}
+
+priv fn key(mut a: App, e: terminal.Event, bytes: [u8], jobs: std.sync.Channel<capillary.link.Job>, posts: Vec<std.sync.Channel<capillary.link.Post>>) -> tui.Action
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+{
+    let orders: Vec<capillary.task.Order> = []
+    let action = match e {
+        .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { tui.Action.None } else { press(mut a, code, mods, mut orders) },
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { a.screen.scroll(3) }
+            else if kind == terminal.MOUSE_SCROLL_DOWN { a.screen.scroll(-3) }
+            else { return .None }
+            .Redraw
+        }
+        .Paste { span } => {
+            let text = std.text.from_utf8_slice(bytes[span.off..span.off + span.len]) ?? ""
+            let _ = a.screen.input.paste(text)
+            .Redraw
+        }
+        _ => .None,
+    }
+    carry_out(move orders, jobs, posts)
+    action
+}
+
+priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Order>) -> tui.Action
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+{
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let was_leaving = a.leaving
+    a.leaving = false
+    a.screen.hint = ""
+    if ctrl && code == 'c' {
+        if !a.screen.input.is_empty() {
+            a.screen.input.clear()
+            return .Redraw
+        }
+        if was_leaving { return .Quit }
+        a.leaving = true
+        a.screen.hint = "Ctrl+C again to leave"
+        return .Redraw
+    }
+    if !a.trusted {
+        if code == 'y' {
+            a.trusted = true
+            capillary.store.trust(a.tasks[a.at].folder) catch { _ => a.screen.hint = "Could not remember that; asking again next time" }
+        } else if code == 'n' || code == terminal.KEY_ESCAPE { return .Quit }
+        return .Redraw
+    }
+    if a.screen.help {
+        a.screen.help = false
+        return .Redraw
+    }
+    if a.screen.input.is_empty() && !ctrl {
+        if a.tasks[a.at].questions.len() > 0 {
+            let answer: Option<capillary.task.Answer> = match code { 'y' => .Some(.Once), 'a' => .Some(.Always), 'n' => .Some(.No), _ => .None }
+            if answer is .Some(x) {
+                a.tasks[a.at].answer(0, x, "", mut orders)
+                return .Redraw
+            }
+        }
+        if a.tasks[a.at].offer && code == terminal.KEY_ENTER {
+            let diff = changes(a.tasks[a.at].folder)
+            a.tasks[a.at].take_over(diff, mut orders)
+            return .Redraw
+        }
+    }
+    if code == terminal.KEY_F1 { a.screen.help = true }
+    else if code == terminal.KEY_F1 + 1 { a.screen.theme = (a.screen.theme + 1) % capillary.theme.NAMES.len() }
+    else if ctrl && code == 't' { a.tasks[a.at].switch(mut orders) }
+    else if ctrl && code == 'o' { a.screen.fold() }
+    else if shift && code == terminal.KEY_TAB {
+        let next = a.tasks[a.at].mode.next()
+        a.tasks[a.at].set_mode(next, mut orders)
+    }
+    else if code == terminal.KEY_PAGE_UP { a.screen.scroll(a.screen.page()) }
+    else if code == terminal.KEY_PAGE_DOWN { a.screen.scroll(-a.screen.page()) }
+    else if code == terminal.KEY_END && a.screen.up > 0 { a.screen.up = 0 }
+    else if code == terminal.KEY_UP && a.screen.input.line_count() <= 1 && recall(mut a, true) { }
+    else if code == terminal.KEY_DOWN && a.screen.input.line_count() <= 1 && recall(mut a, false) { }
+    else {
+        match a.screen.input.handle_key(.{ code, mods }) {
+            .Submit => {
+                let text = a.screen.input.text().trim()
+                if !text.is_empty() { send(mut a, text, mut orders) }
+            }
+            .Cancel => a.tasks[a.at].stop(mut orders),
+            _ => {}
+        }
+    }
+    .Redraw
+}
+
+/// Steps through what was said before. False when there is nothing that way.
+priv fn recall(mut a: App, back: bool) -> bool {
+    let at = a.screen.past_at
+    let n = a.screen.past.len()
+    if back {
+        // What is being typed is not thrown away for an old line.
+        if at == 0 || (at == n && !a.screen.input.is_empty()) { return false }
+        a.screen.past_at = at - 1
+    } else {
+        if at >= n { return false }
+        a.screen.past_at = at + 1
+    }
+    let text = if a.screen.past_at < n { a.screen.past[a.screen.past_at].clone() } else { "" }
+    a.screen.input.set_text(text)
+    true
+}

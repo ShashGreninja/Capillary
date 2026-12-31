@@ -1,0 +1,35 @@
+/// Artery's four looks, for the terminal.
+namespace capillary.theme
+
+@derive(Copy)
+pub struct Theme {
+    dark: bool
+    ground: ui.tokens.PackedColor
+    raised: ui.tokens.PackedColor
+    field: ui.tokens.PackedColor
+    line: ui.tokens.PackedColor
+    text: ui.tokens.PackedColor
+    quiet: ui.tokens.PackedColor
+    pulse: ui.tokens.PackedColor
+    code: ui.tokens.PackedColor
+    added: ui.tokens.PackedColor
+    removed: ui.tokens.PackedColor
+}
+
+pub const NAMES: [str; 4] = ["Arterial", "Venous", "Plasma", "Clot"]
+
+priv fn of(dark: bool, c: [u32; 10]) -> Theme {
+    let h: [ui.tokens.PackedColor; 10] = [ui.tokens.PackedColor.default(); 10]
+    for i in 0..10u64 { h[i] = ui.tokens.PackedColor.hex(c[i]) }
+    .{ dark, ground: h[0], raised: h[1], field: h[2], line: h[3], text: h[4], quiet: h[5], pulse: h[6], code: h[7], added: h[8], removed: h[9] }
+}
+
+/// The look called `NAMES[at]`; the first for any other number.
+pub fn get(at: u64) -> Theme {
+    match at {
+        1 => of(true, [0x100a14, 0x1a1020, 0x291a31, 0x40294b, 0xefe6ee, 0xa994ae, 0xd0567f, 0xc9b2dc, 0x8fc7a0, 0xe07a8c]),
+        2 => of(false, [0xfaf4e8, 0xf3e8d2, 0xfffaf0, 0xdcc9a4, 0x2e1613, 0x75584c, 0xb3202f, 0x7a3b1c, 0x2f6b3c, 0xa3222f]),
+        3 => of(true, [0x080506, 0x0e090a, 0x1a1113, 0x2c1d20, 0xddd0cd, 0x917c7c, 0xc4404e, 0xc2a49a, 0x86b08c, 0xcf6a72]),
+        _ => of(true, [0x16090b, 0x210d10, 0x31151a, 0x4a2027, 0xf4e9e4, 0xb9979a, 0xf0465a, 0xe8b9a0, 0x93c79b, 0xf08a8f]),
+    }
+}

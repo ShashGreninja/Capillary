@@ -12,9 +12,9 @@ pub struct Job { line: u64, program: str, args: Vec<str>, cwd: str, first: str }
 /// Something for a running program: a line to say to it, or the wish that it ends.
 pub enum Post { Say { text: str }, Hang }
 
-/// What a worker reports.
+/// What a worker reports. Clicks take the same way to the main loop, since it waits on one channel.
 @derive(Eq, Show)
-pub enum Word { Said { line: u64, text: str }, Ended { line: u64, note: str } }
+pub enum Word { Said { line: u64, text: str }, Ended { line: u64, note: str }, Clicked { entry: u64 } }
 
 /// While a program is busy, the wait for its next words. A line to say waits at most this long.
 priv const BUSY_NS: u64 = 8_000_000

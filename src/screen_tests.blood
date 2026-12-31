@@ -1,0 +1,80 @@
+namespace capillary.screen
+
+priv fn shown(mut s: Screen, t: capillary.task.Task, trusted: bool, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<capillary.link.Word>(cols, rows)
+    app.draw { v => draw(mut s, t, trusted, 0, mut v) }
+    app.text()
+}
+
+priv fn task() -> capillary.task.Task {
+    let t = capillary.task.Task.new(0, "/home/me/project")
+    t.talk.add(capillary.talk.you("add a flag"))
+    t.talk.add(.{ kind: .Reply, text: "I will **edit** `main.c`." })
+    t.talk.add(.{ kind: .Deed, act: .{ id: "1", verb: "Run", target: "make test" }, text: "all good" })
+    t
+}
+
+test "an empty task says where it is and what to press" {
+    let s = Screen.new()
+    let t = capillary.task.Task.new(0, "/home/me/project")
+    let text = shown(mut s, t, true, 80, 24)
+    assert text.contains("c a p i l l a r y")
+    assert text.contains("/home/me/project")
+    assert text.contains("What should Claude do?")
+}
+
+test "deeds are one line until they are opened" {
+    let s = Screen.new()
+    let t = task()
+    let text = shown(mut s, t, true, 80, 24)
+    assert text.contains("▌ add a flag")
+    assert text.contains("I will edit main.c.")
+    assert text.contains("✓ Run make test")
+    assert !text.contains("all good")
+    s.toggle(2)
+    assert shown(mut s, t, true, 80, 24).contains("│ all good")
+    s.toggle(2)
+    assert !shown(mut s, t, true, 80, 24).contains("all good")
+}
+
+test "a question shows what is asked, whatever is in it" {
+    let s = Screen.new()
+    let t = task()
+    t.questions.push(.{ side: .Claude, ask: .{ token: "1", act: "a", verb: "Run", target: "rm -rf x\u{1b}[2J\nsecond line" } })
+    let text = shown(mut s, t, true, 80, 24)
+    assert text.contains("Claude asks to run")
+    assert text.contains("rm -rf x")
+    assert text.contains("second line")
+    assert !text.contains("\u{1b}")
+}
+
+test "an untrusted folder is asked about first" {
+    let s = Screen.new()
+    assert shown(mut s, task(), false, 80, 24).contains("Do you trust this folder?")
+}
+
+test "looking back stays in place while words arrive" {
+    let s = Screen.new()
+    let t = task()
+    for i in 0..60u64 { t.talk.add(capillary.talk.note("note $i")) }
+    let _ = shown(mut s, t, true, 80, 24)
+    s.scroll(20)
+    let before = shown(mut s, t, true, 80, 24)
+    t.talk.add(capillary.talk.note("late"))
+    let after = shown(mut s, t, true, 80, 24)
+    assert before.lines()[3] == after.lines()[3]
+    assert !after.contains("late")
+    s.up = 0
+    assert shown(mut s, t, true, 80, 24).contains("late")
+}
+
+test "tiny windows do not break it" {
+    let t = task()
+    t.questions.push(.{ side: .Codex, ask: .{ token: "1", act: "a", verb: "Edit", target: "" } })
+    for size in [(1u16, 1u16), (5, 3), (12, 6), (30, 8), (300, 90)] {
+        let s = Screen.new()
+        let _ = shown(mut s, t, true, size.0, size.1)
+        s.help = true
+        let _ = shown(mut s, t, false, size.0, size.1)
+    }
+}

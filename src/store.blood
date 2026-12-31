@@ -1,0 +1,33 @@
+/// Files Capillary keeps, all in one folder that only the user can read.
+namespace capillary.store
+
+pub fn folder() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if base.starts_with("/") { return std.path.join(base, "capillary") }
+    std.path.join(std.sys.Env.var("HOME") ?? "/", ".local/share/capillary")
+}
+
+priv fn ready() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = folder()
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
+    dir
+}
+
+/// Whether the user has said that agents may work in `project`, or in a folder around it.
+pub fn is_trusted(project: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let list = std.sys.Fs.read_text(std.path.join(folder(), "trusted")) catch { _ => return false }
+    for l in list.lines() {
+        if !l.is_empty() && (l == project || project.starts_with(if l == "/" { "/" } else { "$l/" })) { return true }
+    }
+    false
+}
+
+pub fn trust(project: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(ready()?, "trusted")
+    let list = std.sys.Fs.read_text(path) catch { _ => "" }
+    list.push("$project\n")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(list))?
+}
