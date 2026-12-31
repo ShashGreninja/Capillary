@@ -17,8 +17,12 @@ pub fn Side.title(s: Side) -> str { match s { .Claude => "Claude", .Codex => "Co
 pub struct Act { id: str, within: str = "", verb: str, target: str, detail: str = "" }
 
 /// A question the agent cannot go on without. `token` is what the answer must carry back.
+/// With `queries` it wants choices, not permission.
 @derive(Eq, Show)
-pub struct Ask { token: str, act: str, verb: str, target: str, detail: str = "", input: str = "" }
+pub struct Ask { token: str, act: str, verb: str, target: str, detail: str = "", input: str = "", queries: Vec<Query> = [] }
+
+@derive(Eq, Show)
+pub struct Query { id: str, text: str, options: Vec<(str, str)>, many: bool = false }
 
 /// How much of one allowance is gone. `resets` is in seconds since 1970, or 0 when not reported.
 @derive(Eq, Show, std.Json)
@@ -44,6 +48,14 @@ pub enum Event {
     /// The program no longer needs an answer to this question.
     Unasked { token: str },
     Usage { allowances: Vec<Allowance> },
+    /// A helper of the agent's own began. What it does names `id`, and belongs under the deed `act`.
+    Helper { id: str, act: str },
+    HelperTurn { id: str, turn: str },
+    HelperEnded { id: str },
+    /// The agent wants the other one to do `task`, and waits for what comes back.
+    Called { token: str, call: str, act: str, task: str },
+    /// A line the program is owed, whatever else is going on.
+    Owed { line: str },
     TurnEnded { end: End, note: str },
     /// The program answered one of Capillary's own requests.
     Answered { request: str, ok: bool, body: str },

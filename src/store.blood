@@ -47,6 +47,7 @@ pub struct Card {
     claude: Memory
     codex: Memory
     shots: Vec<capillary.task.Shot>
+    @std.Json(default) tree: Option<capillary.tree.Tree>
 }
 
 /// How to bring back what one agent remembers.
@@ -58,7 +59,7 @@ priv fn memory(h: capillary.task.Half) -> Memory { .{ session: h.session.clone()
 pub fn card(t: capillary.task.Task, now: u64) -> Card {
     .{
         version: 1, id: t.id.clone(), title: t.title.clone(), folder: t.folder.clone(), changed: now, side: t.side, mode: t.mode,
-        claude: memory(t.claude), codex: memory(t.codex), shots: t.shots.clone(),
+        claude: memory(t.claude), codex: memory(t.codex), shots: t.shots.clone(), tree: t.tree.clone(),
     }
 }
 
@@ -118,6 +119,7 @@ pub fn open(c: Card, slot: u64) -> capillary.task.Task needs { std.sys.Env, std.
     t.title = c.title.clone()
     t.side = c.side
     t.mode = c.mode
+    t.tree = c.tree.clone()
     t.claude = recall(c.claude, entries.len())
     t.codex = recall(c.codex, entries.len())
     for x in c.shots { if x.entry < entries.len() && !x.after.is_empty() { t.shots.push(x.clone()) } }
@@ -130,6 +132,16 @@ pub fn open(c: Card, slot: u64) -> capillary.task.Task needs { std.sys.Env, std.
 
 priv fn recall(m: Memory, entries: u64) -> capillary.task.Half {
     .{ session: m.session.clone(), model: m.model.clone(), effort: m.effort.clone(), told: std.num.min(m.told, entries) }
+}
+
+/// Where links to lent skills go, for one task.
+pub fn links(id: str) -> str needs { std.sys.Env } { std.path.join(std.path.join(folder(), "links"), id) }
+
+/// Where the copy of a project for one task goes.
+pub fn copy(id: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(ready()?, "copies")
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+    std.path.join(dir, id)
 }
 
 /// Where the pictures of `project` for one task go, if it is a folder to take pictures of.

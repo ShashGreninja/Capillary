@@ -1,0 +1,87 @@
+/// Longer texts the reader can open over the conversation: the project's changes, what a handoff
+/// says, and how both agents are set up.
+namespace capillary.sheets
+
+priv fn run(text: str, ink: capillary.page.Ink, bold: bool = false) -> capillary.page.Run { .{ text: text.clone(), look: .{ ink, bold } } }
+
+priv fn heading(text: str, mut out: Vec<capillary.page.Line>) {
+    if out.len() > 0 { out.push(.{ runs: [] }) }
+    out.push(.{ runs: [run(text, .Accent, true)] })
+}
+
+/// `name` in a column of its own, so that what follows lines up.
+priv fn row(name: str, column: u64, about: str, width: u64, ink: capillary.page.Ink, mut out: Vec<capillary.page.Line>) {
+    let left = ui.tokens.fit(capillary.page.clean(name), column, .Right)
+    let gap = std.text.repeat(" ", column - std.num.min(column, left.str_width()) + 2)
+    let room = if width > column + 8 { width - column - 2 } else { 6 }
+    out.push(.{ runs: [run("$left$gap", .Plain), run(ui.tokens.fit(capillary.page.clean(about), room, .Right), ink)] })
+}
+
+pub fn plain(text: str, width: u64) -> Vec<capillary.page.Line> {
+    let out: Vec<capillary.page.Line> = []
+    capillary.page.text(text, width, .{}, "", mut out)
+    out
+}
+
+pub fn changes(patch: str, width: u64) -> Vec<capillary.page.Line> {
+    let out: Vec<capillary.page.Line> = []
+    if patch.trim().is_empty() { out.push(.{ runs: [run("Nothing has changed.", .Quiet)] }) }
+    else { capillary.page.diff(capillary.talk.shorten(patch, 400_000), width, "", mut out) }
+    out
+}
+
+/// How long until `at`, both in seconds since 1970.
+pub fn until(at: u64, now: u64) -> str {
+    if at <= now { return "now" }
+    let minutes = (at - now + 59) / 60
+    if minutes < 60 { "in $minutes min" }
+    else if minutes < 48 * 60 { "in ${minutes / 60} h ${minutes % 60} min" }
+    else { "in ${minutes / 1440} days" }
+}
+
+priv fn plan(h: capillary.task.Half, now: u64) -> str {
+    if h.allowances.len() == 0 { return "not reported yet" }
+    let parts: Vec<str> = []
+    for a in h.allowances { parts.push("${a.name}: ${a.percent}% used${if a.resets > 0 { ", starts anew ${until(a.resets, now)}" } else { "" }}") }
+    std.text.join(parts, "   ")
+}
+
+/// Everything about the two agents that is not in the conversation. `now` is in seconds since 1970.
+pub fn setup(t: capillary.task.Task, now: u64, width: u64) -> Vec<capillary.page.Line> {
+    let out: Vec<capillary.page.Line> = []
+    heading("Plans", mut out)
+    row("Claude", 10, plan(t.claude, now), width, .Quiet, mut out)
+    row("Codex", 10, plan(t.codex, now), width, .Quiet, mut out)
+
+    heading("What each mode means", mut out)
+    let modes: [(str, str, str); 4] = [
+        ("Read only", "asks, and Capillary refuses changes and commands", "read-only sandbox, never asks to leave it"),
+        ("Ask", "asks before changes and commands", "asks before changes and all but harmless commands"),
+        ("Auto-edit", "edits freely, asks before commands", "may write in this folder, asks to go further"),
+        ("Plan", "looks around and proposes a plan first", "looks around and proposes a plan first"),
+    ]
+    for m in modes {
+        row(m.0, 10, "Claude   ${m.1}", width, .Quiet, mut out)
+        row("", 10, "Codex    ${m.2}", width, .Quiet, mut out)
+    }
+    capillary.page.text("Close, but not the same: Claude also follows your own allow rules, and Codex shuts every command in a sandbox.", width, .{ ink: .Quiet, italic: true }, "", mut out)
+
+    let kinds: [(capillary.setup.Kind, str); 3] = [(.Skill, "Skills"), (.Server, "MCP servers"), (.Words, "Instructions")]
+    for k in kinds {
+        heading(k.1, mut out)
+        let any = false
+        for i in t.items {
+            if i.kind != k.0 { continue }
+            any = true
+            let who = if !i.note.is_empty() { "not shared: ${i.note}" }
+                else if i.claude && i.codex { "both" }
+                else if i.claude { "Claude, lent to Codex" }
+                else { "Codex, lent to Claude" }
+            row(i.name, 26, "$who   ${i.place}", width, if i.lent { .Added } else { .Quiet }, mut out)
+        }
+        if !any { out.push(.{ runs: [run("none", .Quiet)] }) }
+    }
+    out.push(.{ runs: [] })
+    capillary.page.text("Lent for this session only; neither program's own files are changed. Servers with a login of their own may want it once more. Servers that come with Claude Code's plugins or your claude.ai account stay with Claude.", width, .{ ink: .Quiet, italic: true }, "", mut out)
+    out
+}

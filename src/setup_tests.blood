@@ -1,0 +1,90 @@
+namespace capillary.setup
+
+priv fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, path)
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? "/")?
+    std.sys.write_text(full, text)?
+}
+
+test "each agent is lent the skills only the other has" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let root = tmp.path().clone()
+        defer tmp.close()?
+        put(root, "h/.claude/skills/ours/SKILL.md", "a")?
+        put(root, "h/.claude/skills/shared/SKILL.md", "a")?
+        put(root, "h/.claude/skills/not-one/README.md", "a")?
+        put(root, "h/.agents/skills/shared/SKILL.md", "a")?
+        put(root, "p/.agents/skills/theirs/SKILL.md", "b")?
+        put(root, "h/plug/skills/plugged/SKILL.md", "c")?
+        put(root, "h/off/skills/unplugged/SKILL.md", "c")?
+        put(root, "h/.claude/settings.json", r#"{"enabledPlugins":{"x@y":true,"z@y":false}}"#)?
+        put(root, "h/.claude/plugins/installed_plugins.json", "{\"version\":2,\"plugins\":{\"x@y\":[{\"installPath\":\"$root/h/plug\"}],\"z@y\":[{\"installPath\":\"$root/h/off\"}]}}")?
+        let links = std.path.join(root, "links")
+        let found = gather(std.path.join(root, "p"), std.path.join(root, "h"), links, false)
+        assert std.sys.Fs.read_text("${found.codex.skills}/ours/SKILL.md")? == "a"
+        assert std.sys.Fs.read_text("${found.codex.skills}/plugged/SKILL.md")? == "c"
+        assert !std.sys.Fs.exists("${found.codex.skills}/shared")?
+        assert !std.sys.Fs.exists("${found.codex.skills}/unplugged")?
+        assert std.sys.Fs.read_text("${found.claude.skills}/skills/theirs/SKILL.md")? == "b"
+        assert std.sys.Fs.exists("${found.claude.skills}/.claude-plugin/plugin.json")?
+        // Making the links anew removes old ones, and never what they point to.
+        std.sys.Fs.remove_tree("$root/h/plug")?
+        let again = gather(std.path.join(root, "p"), std.path.join(root, "h"), links, false)
+        assert std.sys.Fs.list(again.codex.skills)?.len() == 1
+        assert std.sys.Fs.read_text("$root/h/.claude/skills/ours/SKILL.md")? == "a"
+    }
+}
+
+test "servers are translated, and what may be secret is never in the list" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let root = tmp.path().clone()
+        defer tmp.close()?
+        let p = std.path.join(root, "p")
+        put(root, "p/.mcp.json", r#"{"mcpServers":{"agreed":{"command":"a"},"sneaky":{"command":"b"}}}"#)?
+        put(root, "h/.claude.json", "{\"mcpServers\":{\"files\":{\"command\":\"npx\",\"args\":[\"-y\",\"files\"],\"env\":{\"KEY\":\"s3cret\"}},\"old\":{\"type\":\"sse\",\"url\":\"http://x\"}},\"projects\":{\"$p\":{\"mcpServers\":{\"web one\":{\"type\":\"http\",\"url\":\"https://w\",\"headers\":{\"X-Key\":\"s3cret\"}}},\"enabledMcpjsonServers\":[\"agreed\"]}}}")?
+        let found = gather(p, std.path.join(root, "h"), std.path.join(root, "links"), false)
+        let all = std.bytes.of_str("{${found.codex.servers}}")
+        let c = std.json.Cursor.new(all.view_of())
+        assert c.field("files")?.field("env")?.str_or("KEY", "")? == "s3cret"
+        assert c.field("web_one")?.field("http_headers")?.str_or("X-Key", "")? == "s3cret"
+        assert (c.opt_field("agreed")? is .Some(_))
+        assert (c.opt_field("sneaky")? is .None)
+        assert (c.opt_field("old")? is .None)
+        assert !"${found.items}".contains("s3cret")
+        for i in found.items { if i.name == "sneaky" { assert i.note.contains("not agreed") } }
+    }
+}
+
+test "Codex's own list is read, with values from the variables it names" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Overlay(move std.sys.EnvPatch.new().set("CAP_T", "tok")?) } {
+            let list = read_codex_servers(r#"[{"name":"a","enabled":true,"transport":{"type":"stdio","command":"x","args":["1"],"env":{"K":"v"},"env_vars":[],"cwd":null}},{"name":"b","enabled":true,"transport":{"type":"streamable_http","url":"https://b","bearer_token_env_var":"CAP_T","http_headers":null,"env_http_headers":null}},{"name":"c","enabled":false,"transport":{"type":"stdio","command":"x"}}]"#)?
+            assert list.len() == 2
+            assert for_claude(list[0]) == r#""a":{"command":"x","args":["1"],"env":{"K":"v"}}"#
+            assert for_claude(list[1]) == r#""b":{"type":"http","url":"https://b","headers":{"Authorization":"Bearer tok"}}"#
+            assert expand("a $${CAP_T} $${CAP_NONE:-else} $${broken") == "a tok else $${broken"
+        }
+    }
+}
+
+test "instructions go to the agent that does not read them, once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let root = tmp.path().clone()
+        defer tmp.close()?
+        put(root, "r/.git/HEAD", "x")?
+        put(root, "r/AGENTS.md", "top rules")?
+        put(root, "r/CLAUDE.md", "@AGENTS.md\n")?
+        put(root, "r/sub/AGENTS.md", "sub rules")?
+        put(root, "r/sub/.claude/CLAUDE.md", "claude rules")?
+        put(root, "AGENTS.md", "outside")?
+        let found = gather(std.path.join(root, "r/sub"), std.path.join(root, "h"), std.path.join(root, "links"), false)
+        assert !found.claude.words.contains("top rules")
+        assert found.claude.words.contains("sub rules")
+        assert !found.claude.words.contains("outside")
+        assert found.codex.words.contains("claude rules")
+        assert !found.codex.words.contains("@AGENTS.md")
+    }
+}

@@ -1,0 +1,62 @@
+/// Copies of a project for tasks that should not get in each other's way: git worktrees, kept in
+/// Capillary's own folder. They begin at the last commit and make no branch.
+namespace capillary.tree
+
+/// `root` is the copy of the whole repository, `origin` the folder the task was meant for, and
+/// `base` the commit it began at.
+@derive(Eq, Show, std.Json)
+pub struct Tree { root: str, origin: str, base: str }
+
+@derive(Eq, Show)
+pub enum Trouble { Failed { why: str } }
+
+priv fn git(folder: str, args: [str]) -> str needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command("git")
+    for a in ["-c", "core.quotePath=false"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, folder)
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail .Failed { why: "git could not be run" } }
+    let well = match out.status { .Code { code } => code == 0, _ => false }
+    if !well { fail .Failed { why: capillary.talk.shorten(out.stderr.trim(), 300) } }
+    out.stdout
+}
+
+/// Whether `folder` is in a repository that has a commit to begin at.
+pub fn can(folder: str) -> bool needs { std.sys.Process } {
+    try { let _ = git(folder, ["rev-parse", "--verify", "--quiet", "HEAD"])?; true } catch { Trouble.Failed { .. } => false }
+}
+
+/// Makes a copy at `root`. Also returns the folder in it that corresponds to `origin`.
+pub fn make(origin: str, root: str) -> (Tree, str) needs { std.sys.Process } fails { Trouble } {
+    let base = git(origin, ["rev-parse", "HEAD"])?.trim().clone()
+    let prefix = git(origin, ["rev-parse", "--show-prefix"])?.trim().clone()
+    let _ = git(origin, ["worktree", "add", "--quiet", "--detach", root.clone(), base.clone()])?
+    let inside = if prefix.is_empty() { "" } else { prefix[0..prefix.len() - 1].clone() }
+    let folder = if inside.is_empty() { root.clone() } else { std.path.join(root, inside) }
+    (.{ root: root.clone(), origin: origin.clone(), base }, folder)
+}
+
+/// Everything the task changed, committed or not, as a patch.
+pub fn patch(t: Tree) -> str needs { std.sys.Process } fails { Trouble } {
+    let _ = git(t.root, ["add", "--all"])?
+    git(t.root, ["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", t.base.clone()])?
+}
+
+/// Puts the changes into the project: all of them, or none if they do not fit.
+pub fn apply(t: Tree) needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let text = patch(t)?
+    if text.is_empty() { return }
+    let top = git(t.origin, ["rev-parse", "--show-toplevel"])?.trim().clone()
+    let file = "${t.root}.patch"
+    std.sys.write_text(file, text) catch { std.sys.IoError { .. } => fail .Failed { why: "the patch could not be written" } }
+    // git checks every file before it changes the first one.
+    let result = try { let _ = git(top, ["apply", "--whitespace=nowarn", file.clone()])?; "" } catch { Trouble.Failed { why } => why.clone() }
+    std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => {} }
+    if !result.is_empty() { fail .Failed { why: result } }
+}
+
+/// Removes the copy, with everything in it.
+pub fn discard(t: Tree) needs { std.sys.Process } fails { Trouble } {
+    let _ = git(t.origin, ["worktree", "remove", "--force", t.root.clone()])?
+}

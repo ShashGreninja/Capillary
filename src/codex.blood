@@ -2,21 +2,37 @@
 namespace capillary.codex
 
 /// Reads one line from the program and adds what it means to `out`. Kinds of message this does
-/// not know are skipped: Codex marks this protocol as experimental, and it grows.
-pub fn read(line: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+/// not know are skipped: Codex marks this protocol as experimental, and it grows. Codex's helpers
+/// are conversations of their own on the same line; `session` is the one that is not a helper's.
+pub fn read(line: str, session: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
     let bytes = std.bytes.of_str(line)
     let m = std.json.Cursor.new(bytes.view_of())
     let method = m.str_or("method", "")?
     if method.is_empty() { return read_answer(m, mut out)? }
     let p = m.field("params")?
     if m.opt_field("id")? is .Some(id) { return read_request(method, move text_of(id)?, p, mut out)? }
+    let thread = p.str_or("threadId", "") catch { _ => "" }
+    let within = if thread == session || session.is_empty() { "" } else { thread }
+    if !within.is_empty() {
+        match method {
+            "turn/started" => {
+                out.push(.HelperTurn { id: within, turn: p.field("turn")?.str_or("id", "")? })
+                return
+            }
+            "turn/completed" => {
+                out.push(.HelperEnded { id: within })
+                return
+            }
+            _ => {}
+        }
+    }
     match method {
         "turn/started" => out.push(.TurnStarted { id: p.field("turn")?.str_or("id", "")? }),
-        "item/agentMessage/delta" => out.push(.Text { within: "", text: p.str_or("delta", "")? }),
+        "item/agentMessage/delta" => out.push(.Text { within, text: p.str_or("delta", "")? }),
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => out.push(.Thinking),
         "item/commandExecution/outputDelta" => out.push(.Output { act: p.str_or("itemId", "")?, text: p.str_or("delta", "")? }),
-        "item/started" => read_item(p.field("item")?, false, mut out)?,
-        "item/completed" => read_item(p.field("item")?, true, mut out)?,
+        "item/started" => read_item(p.field("item")?, within, false, mut out)?,
+        "item/completed" => read_item(p.field("item")?, within, true, mut out)?,
         "serverRequest/resolved" => {
             if p.opt_field("requestId")? is .Some(id) { out.push(.Unasked { token: text_of(id)? }) }
         }
@@ -48,17 +64,29 @@ priv fn read_answer(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fai
     }
 }
 
-priv fn read_item(item: std.json.Cursor, ended: bool, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+priv fn read_item(item: std.json.Cursor, within: str, ended: bool, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
     let id = item.str_or("id", "")?
     let kind = item.str_or("type", "")?
     if kind == "agentMessage" {
-        if ended { out.push(.TextEnd { within: "" }) }
+        if ended { out.push(.TextEnd { within: within.clone() }) }
+        return
+    }
+    if kind == "plan" {
+        if ended {
+            out.push(.Text { within: within.clone(), text: item.str_or("text", "")? })
+            out.push(.TextEnd { within: within.clone() })
+        }
         return
     }
     let (verb, target, detail) = describe(kind, item)?
     if verb.is_empty() { return }
+    if kind == "collabAgentToolCall" && item.opt_field("receiverThreadIds")? is .Some(found) {
+        let threads = found
+        while threads.next_elem()? is .Some(x) { out.push(.Helper { id: x.as_str()?, act: id.clone() }) }
+    }
+    if kind == "subAgentActivity" { out.push(.Helper { id: item.str_or("agentThreadId", "")?, act: id.clone() }) }
     if !ended {
-        out.push(.Began { act: .{ id, verb, target, detail } })
+        out.push(.Began { act: .{ id, within: within.clone(), verb, target, detail } })
         return
     }
     let status = item.str_or("status", "completed") catch { _ => "completed" }
@@ -70,8 +98,18 @@ priv fn read_item(item: std.json.Cursor, ended: bool, mut out: Vec<capillary.eve
             else if item.opt_field("result")? is .Some(r) { std.text.from_utf8_slice(r.raw()?) ?? "" }
             else { "" }
         }
+        "dynamicToolCall" => {
+            let text = ""
+            if item.opt_field("contentItems")? is .Some(found) {
+                let parts = found
+                if parts.kind()? == .Array { while parts.next_elem()? is .Some(x) { text.push(x.str_or("text", "")?) } }
+            }
+            text
+        }
         _ => "",
     }
+    // Some deeds only come when they are over.
+    out.push(.Began { act: .{ id: id.clone(), within: within.clone(), verb, target, detail } })
     out.push(.Done { act: id, ok: status == "completed", output })
 }
 
@@ -92,6 +130,11 @@ priv fn describe(kind: str, item: std.json.Cursor) -> (str, str, str) fails { st
         "webSearch" => ("Look up", item.str_or("query", "")?, ""),
         "imageView" => ("View", item.str_or("path", "")?, ""),
         "collabAgentToolCall" => ("Helper", item.str_or("tool", "")?, item.str_or("prompt", "")?),
+        "subAgentActivity" => if item.str_or("kind", "")? == "started" { ("Helper", item.str_or("agentPath", "")?, "") } else { ("", "", "") },
+        "dynamicToolCall" => {
+            let task = if item.opt_field("arguments")? is .Some(a) { a.str_or("task", "") catch { _ => "" } } else { "" }
+            (if item.str_or("tool", "")? == "ask_claude" { "Ask Claude" } else { item.str_or("tool", "")? }, task, "")
+        }
         "contextCompaction" => ("Shorten", "the conversation, to make room", ""),
         _ => ("", "", ""),
     }
@@ -136,6 +179,39 @@ priv fn read_request(method: str, move token: str, p: std.json.Cursor, mut out: 
         "item/fileChange/requestApproval" => out.push(.Asks { ask: .{
             token, act, verb: "Edit", target: p.str_or("grantRoot", "")?, detail: reason, input: method.clone(),
         } }),
+        "item/tool/call" => out.push(.Called { token, call: "", act: p.str_or("callId", "")?, task: if p.opt_field("arguments")? is .Some(a) { a.str_or("task", "") catch { _ => "" } } else { "" } }),
+        "item/tool/requestUserInput" => {
+            let queries: Vec<capillary.event.Query> = []
+            // Without anything to choose it is refused like the unknown ones: an error here would leave Codex waiting.
+            let asked = p.opt_field("questions")?
+            let .Some(list) = asked else {
+                out.push(.Asks { ask: .{ token, act, verb: "", target: method.clone(), input: method.clone() } })
+                return
+            }
+            while list.next_elem()? is .Some(q) {
+                let options: Vec<(str, str)> = []
+                if q.opt_field("options")? is .Some(found) {
+                    let choices = found
+                    if choices.kind()? == .Array { while choices.next_elem()? is .Some(o) { options.push((o.str_or("label", "")?, o.str_or("description", "")?)) } }
+                }
+                queries.push(.{ id: q.str_or("id", "")?, text: q.str_or("question", "")?, options })
+            }
+            out.push(.Asks { ask: .{ token, act, verb: "Question", target: "", input: method.clone(), queries } })
+        }
+        // Codex asks like this before it uses a tool of an MCP server. Forms with something to fill in are refused.
+        "mcpServer/elicitation/request" => {
+            let blank = p.str_or("mode", "")? == "form"
+            if p.opt_field("requestedSchema")? is .Some(schema) {
+                if schema.opt_field("properties")? is .Some(found) {
+                    let fields = found
+                    if fields.next_field()? is .Some(_) { blank = false }
+                }
+            }
+            out.push(.Asks { ask: .{
+                token, act, verb: if blank { "Use ${p.str_or("serverName", "a server")?}" } else { "" },
+                target: if blank { p.str_or("message", "")? } else { method.clone() }, input: method.clone(),
+            } })
+        }
         // Anything else would leave Codex waiting, so it is asked about too, and only ever refused.
         _ => out.push(.Asks { ask: .{ token, act, verb: "", target: method.clone(), detail: reason, input: method.clone() } }),
     }
@@ -192,12 +268,29 @@ pub fn hello(id: u64) -> str {
 }
 
 /// How to start or resume a conversation. Empty strings leave a choice to Codex itself.
-pub struct Start { cwd: str, sandbox: str = "read-only", approval: str = "on-request", model: str = "", resume: str = "", extra: str = "" }
+/// `words` are instructions to add, `servers` the inside of a JSON object of MCP servers, and
+/// `hands_over` offers the tool that asks Claude.
+pub struct Start {
+    cwd: str
+    sandbox: str = "read-only"
+    approval: str = "on-request"
+    model: str = ""
+    resume: str = ""
+    words: str = ""
+    servers: str = ""
+    hands_over: bool = false
+}
 
 pub fn open(id: u64, s: Start) -> str {
     let p = "{\"cwd\":${std.json.encode(s.cwd)},\"sandbox\":\"${s.sandbox}\",\"approvalPolicy\":\"${s.approval}\""
     if !s.model.is_empty() { p.push(",\"model\":${std.json.encode(s.model)}") }
-    if !s.extra.is_empty() { p.push(",\"developerInstructions\":${std.json.encode(s.extra)}") }
+    if !s.words.is_empty() { p.push(",\"developerInstructions\":${std.json.encode(s.words)}") }
+    if !s.servers.is_empty() { p.push(",\"config\":{\"mcp_servers\":{${s.servers}}}") }
+    // A resumed conversation still has the tools it began with.
+    if s.hands_over && s.resume.is_empty() {
+        let about = std.json.encode(capillary.claude.about_handing_over(.Claude))
+        p.push(",\"dynamicTools\":[{\"type\":\"function\",\"name\":\"ask_claude\",\"description\":$about,\"inputSchema\":${capillary.claude.TASK_SCHEMA}}]")
+    }
     if !s.resume.is_empty() { p.push(",\"excludeTurns\":true,\"threadId\":${std.json.encode(s.resume)}") }
     p.push("}")
     call(id, if s.resume.is_empty() { "thread/start" } else { "thread/resume" }, p)
@@ -206,13 +299,20 @@ pub fn open(id: u64, s: Start) -> str {
 priv fn input(text: str) -> str { "\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)},\"text_elements\":[]}]" }
 
 /// What this and later turns run on. Empty strings change nothing.
-pub struct Choice { model: str = "", effort: str = "", sandbox: str = "", approval: str = "" }
+pub struct Choice { model: str = "", effort: str = "", sandbox: str = "", approval: str = "", planning: Option<bool> = .None }
 
 pub fn say(id: u64, thread: str, text: str, c: Choice = Choice {}) -> str {
     let p = "{\"threadId\":${std.json.encode(thread)},${input(text)}"
     if !c.model.is_empty() { p.push(",\"model\":${std.json.encode(c.model)}") }
     if !c.effort.is_empty() { p.push(",\"effort\":${std.json.encode(c.effort)}") }
     if !c.approval.is_empty() { p.push(",\"approvalPolicy\":\"${c.approval}\"") }
+    // Codex wants the model named again here, and stays in this mode until told otherwise.
+    if c.planning is .Some(yes) {
+        if !c.model.is_empty() {
+            let effort = if c.effort.is_empty() { "null" } else { std.json.encode(c.effort) }
+            p.push(",\"collaborationMode\":{\"mode\":\"${if yes { "plan" } else { "default" }}\",\"settings\":{\"model\":${std.json.encode(c.model)},\"reasoning_effort\":$effort,\"developer_instructions\":null}}")
+        }
+    }
     match c.sandbox {
         "read-only" => p.push(",\"sandboxPolicy\":{\"type\":\"readOnly\"}"),
         "workspace-write" => p.push(",\"sandboxPolicy\":{\"type\":\"workspaceWrite\"}"),
@@ -228,6 +328,24 @@ pub fn steer(id: u64, thread: str, turn: str, text: str) -> str {
 
 pub fn stop(id: u64, thread: str, turn: str) -> str {
     call(id, "turn/interrupt", "{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(turn)}}")
+}
+
+/// Adds a folder of skills for as long as the program runs.
+pub fn more_skills(id: u64, folder: str) -> str { call(id, "skills/extraRoots/set", "{\"extraRoots\":[${std.json.encode(folder)}]}") }
+
+/// Answers a `Called`.
+pub fn hand_back(token: str, ok: bool, text: str) -> str {
+    "{\"id\":$token,\"result\":{\"contentItems\":[{\"type\":\"inputText\",\"text\":${std.json.encode(text)}}],\"success\":$ok}}\n"
+}
+
+/// Gives the user's choices, one text for each of the ask's queries.
+pub fn choose(ask: capillary.event.Ask, answers: Vec<str>) -> str {
+    let all = ""
+    for i in 0..std.num.min(answers.len(), ask.queries.len()) {
+        if i > 0 { all.push(",") }
+        all.push("${std.json.encode(ask.queries[i].id)}:{\"answers\":[${std.json.encode(answers[i])}]}")
+    }
+    "{\"id\":${ask.token},\"result\":{\"answers\":{$all}}}\n"
 }
 
 pub fn usage(id: u64) -> str { call(id, "account/rateLimits/read", "{}") }
@@ -275,8 +393,12 @@ pub fn allow(ask: capillary.event.Ask, for_session: bool) -> str {
 pub fn refuse(ask: capillary.event.Ask) -> str { decide(ask, "decline") }
 
 priv fn decide(ask: capillary.event.Ask, decision: str) -> str {
+    if ask.queries.len() > 0 { return "{\"id\":${ask.token},\"result\":{\"answers\":{}}}\n" }
     if ask.verb.is_empty() {
         return "{\"id\":${ask.token},\"error\":{\"code\":-32601,\"message\":\"Capillary cannot do this.\"}}\n"
+    }
+    if ask.input == "mcpServer/elicitation/request" {
+        return "{\"id\":${ask.token},\"result\":{\"action\":\"${if decision == "decline" { "decline" } else { "accept" }}\",\"content\":{}}}\n"
     }
     "{\"id\":${ask.token},\"result\":{\"decision\":\"$decision\"}}\n"
 }

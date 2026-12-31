@@ -1,0 +1,372 @@
+/// The tasks that are open: making, showing, saving and finishing them, and what can be chosen for them.
+namespace capillary
+
+fn fresh(slot: u64, folder: str, there: Programs) -> capillary.task.Task needs { std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let t = capillary.task.Task.new(slot, folder)
+    if !there.claude { t.side = .Codex }
+    t.id = capillary.store.fresh_id()
+    t.album = capillary.store.album(t.id, folder)
+    t
+}
+
+/// What the tasks not on the screen are up to.
+fn others(a: App) -> str {
+    let asking: u64 = 0
+    let working: u64 = 0
+    for i in 0..a.tasks.len() {
+        if i == a.at { continue }
+        if a.tasks[i].questions.len() > 0 || a.tasks[i].offer { asking += 1 } else if a.tasks[i].busy() { working += 1 }
+    }
+    if asking > 0 { "$asking waiting for you" } else if working > 0 { "$working more at work" } else { "" }
+}
+
+/// Saves a task if it changed. Not being able to is said once, and does not stop the work.
+fn keep(mut a: App, slot: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !a.unsaved[slot] { return }
+    a.unsaved[slot] = false
+    capillary.store.save(a.tasks[slot]) catch { std.sys.IoError { path, .. } => a.screen.hint = "Could not save to $path" }
+}
+
+/// A place for one more task: a new one, or one whose task is untouched. None when all are in use.
+fn room(a: App) -> Option<u64> {
+    for i in 0..a.tasks.len() { if a.tasks[i].talk.entries.len() == 0 && !a.tasks[i].claude.live && !a.tasks[i].codex.live { return .Some(i) } }
+    if a.tasks.len() < SLOTS { return .Some(a.tasks.len()) }
+    // A resting task gives up its place: it is saved, and in the list.
+    for i in 0..a.tasks.len() { if i != a.at && !a.tasks[i].claude.live && !a.tasks[i].codex.live { return .Some(i) } }
+    .None
+}
+
+fn put(mut a: App, move t: capillary.task.Task) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let slot = t.slot
+    if slot < a.tasks.len() {
+        keep(mut a, slot)
+        // Late news of the programs that ran here before must not be taken for this task's.
+        t.claude.run = a.tasks[slot].claude.run
+        t.codex.run = a.tasks[slot].codex.run
+        t.loan.run = a.tasks[slot].loan.run
+    }
+    if slot == a.tasks.len() { a.tasks.push(t) } else { a.tasks[slot] = t }
+    show(mut a, slot)
+}
+
+fn show(mut a: App, slot: u64) needs { std.sys.Env, std.sys.Fs } {
+    a.at = slot
+    // A copy is as trustworthy as what it was copied from.
+    let from = if a.tasks[slot].tree is .Some(t) { t.origin.clone() } else { a.tasks[slot].folder.clone() }
+    a.trusted = capillary.store.is_trusted(from)
+    a.screen.reset()
+}
+
+/// Starts a new task. When another one already works in the folder, the user first says where.
+fn begin(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let folder = home_of(a.tasks[a.at])
+    let shared = false
+    for t in a.tasks { if t.talk.entries.len() > 0 && t.folder == folder { shared = true } }
+    if shared && capillary.tree.can(folder) {
+        a.screen.list = .Some(.{ prompt: "Another task uses this folder. Where should the new one work?", rows: [
+            .{ source: .Copy, title: "In a copy of its own", detail: "from the last commit; apply or discard it with Ctrl+G", mark: " " },
+            .{ source: .Here, title: "In the same folder", detail: "both see each other's changes", mark: " " },
+        ] })
+        return
+    }
+    begin_in(mut a, folder, .None)
+}
+
+/// The project a task belongs to, also when it works in a copy.
+fn home_of(t: capillary.task.Task) -> str { if t.tree is .Some(x) { x.origin.clone() } else { t.folder.clone() } }
+
+fn begin_in(mut a: App, folder: str, tree: Option<capillary.tree.Tree>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(slot) = room(a) else {
+        a.screen.hint = "All $SLOTS places are in use; stop a task first"
+        return
+    }
+    let t = fresh(slot, folder, a.there)
+    t.tree = tree.clone()
+    put(mut a, move t)
+}
+
+fn begin_copy(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let origin = home_of(a.tasks[a.at])
+    let made = try {
+        let at = capillary.store.copy(capillary.store.fresh_id())?
+        let (tree, folder) = capillary.tree.make(origin, at)?
+        Option.Some((tree, folder))
+    } catch {
+        capillary.tree.Trouble.Failed { why } => {
+            a.screen.hint = "No copy: $why"
+            Option<(capillary.tree.Tree, str)>.None
+        }
+        std.sys.IoError { .. } => {
+            a.screen.hint = "No place for a copy"
+            Option<(capillary.tree.Tree, str)>.None
+        }
+    }
+    if made is .Some(m) { begin_in(mut a, m.1, .Some(m.0.clone())) }
+}
+
+/// Shows what a copy changed, and offers to apply or discard it.
+fn finish(mut a: App) needs { std.sys.Process } {
+    if a.tasks[a.at].busy() {
+        a.screen.hint = "Stop the agent first"
+        return
+    }
+    let .Some(tree) = a.tasks[a.at].tree.clone() else {
+        a.screen.hint = "This task works in the project itself; there is no copy to finish"
+        return
+    }
+    let text = capillary.tree.patch(tree) catch { capillary.tree.Trouble.Failed { why } => {
+        a.screen.hint = "Cannot compare the copy: $why"
+        return
+    } }
+    let lines = capillary.sheets.changes(text, a.screen.reading_width())
+    a.screen.reader = .Some(.{ title: "What this copy would change in ${tree.origin}", lines, foot: "A  apply to the project     D  discard     Esc  keep working", purpose: .Finish { sure: false } })
+}
+
+/// Ends a copy. Its task goes on in the project itself.
+fn close_copy(mut a: App, wanted: bool, mut orders: Vec<capillary.task.Order>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(tree) = a.tasks[a.at].tree.clone() else { return }
+    if wanted {
+        let why = try { capillary.tree.apply(tree)?; "" } catch { capillary.tree.Trouble.Failed { why } => why.clone() }
+        if !why.is_empty() {
+            a.tasks[a.at].talk.add(capillary.talk.note("The changes do not fit the project as it is now, so nothing was applied. The copy is still here.\n$why"))
+            return
+        }
+    }
+    a.tasks[a.at].move_to(tree.origin, mut orders)
+    a.tasks[a.at].album = capillary.store.album(a.tasks[a.at].id, tree.origin)
+    a.tasks[a.at].talk.add(capillary.talk.note(if wanted { "Applied to the project. This task goes on there." } else { "The copy is discarded. This task goes on in the project itself." }))
+    // The program in the copy may still be closing down, which git does not mind.
+    capillary.tree.discard(tree) catch { capillary.tree.Trouble.Failed { why } => a.tasks[a.at].talk.add(capillary.talk.note("The copy could not be removed: $why")) }
+    a.unsaved[a.at] = true
+    keep(mut a, a.at)
+}
+
+/// Finds what each agent lacks, before a program of this task starts.
+fn prepare(mut a: App, side: capillary.event.Side) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if a.tasks[a.at].half(side).live { return }
+    look_up(mut a)
+}
+
+fn look_up(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let id = a.tasks[a.at].id.clone()
+    let found = capillary.setup.gather(a.tasks[a.at].folder, std.sys.Env.var("HOME") ?? "/", capillary.store.links(id), a.there.codex)
+    a.tasks[a.at].both = a.there.claude && a.there.codex
+    a.tasks[a.at].claude.extra = found.claude
+    a.tasks[a.at].codex.extra = found.codex
+    a.tasks[a.at].items = found.items
+}
+
+fn open_setup(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if a.tasks[a.at].items.len() == 0 { look_up(mut a) }
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let lines = capillary.sheets.setup(a.tasks[a.at], now, a.screen.reading_width())
+    a.screen.reader = .Some(.{ title: "How Claude and Codex are set up", lines })
+}
+
+fn open_brief(mut a: App) needs { std.sys.Process } {
+    if !a.tasks[a.at].behind() {
+        a.screen.hint = "${a.tasks[a.at].side.title()} knows everything so far; nothing will be added"
+        return
+    }
+    let text = a.tasks[a.at].brief(changes(a.tasks[a.at].folder))
+    a.screen.reader = .Some(.{ title: "Sent to ${a.tasks[a.at].side.title()} before your next words", lines: capillary.sheets.plain(text, a.screen.reading_width()) })
+}
+
+fn open_changes(mut a: App) needs { std.sys.Process } {
+    a.screen.reader = .Some(.{ title: "Changes not yet committed", lines: capillary.sheets.changes(changes(a.tasks[a.at].folder), a.screen.reading_width()) })
+}
+
+fn open_helpers(mut a: App) {
+    let rows: Vec<capillary.screen.Row> = []
+    for h in a.tasks[a.at].helpers() { rows.push(.{ source: .Helper { id: h.0.clone() }, title: h.1.clone(), detail: "Enter stops it", mark: "●" }) }
+    if rows.len() == 0 { a.screen.hint = "No helpers at work" } else { a.screen.list = .Some(.{ prompt: "Helpers at work", rows }) }
+}
+
+fn open_list(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let rows: Vec<capillary.screen.Row> = []
+    let open: Vec<str> = []
+    for i in 0..a.tasks.len() {
+        let t = a.tasks[i]
+        if t.talk.entries.len() == 0 { continue }
+        open.push(t.id.clone())
+        let mark = if t.questions.len() > 0 || t.offer { "?" } else if t.busy() { "●" } else { "○" }
+        rows.push(.{ source: .Open { slot: i }, title: t.title.clone(), detail: t.folder.clone(), mark })
+    }
+    for c in capillary.store.cards() {
+        if !open.contains(c.id) { rows.push(.{ source: .Saved { id: c.id.clone() }, title: c.title.clone(), detail: c.folder.clone(), mark: " " }) }
+    }
+    a.screen.list = .Some(.{ prompt: "Type to search your tasks", rows })
+}
+
+/// Offers what the active agent can run on. Its program must run to say so, which costs nothing.
+fn open_models(mut a: App, mut orders: Vec<capillary.task.Order>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let side = a.tasks[a.at].side
+    prepare(mut a, side)
+    a.tasks[a.at].wake(side, mut orders)
+    let h = a.tasks[a.at].half(a.tasks[a.at].side).models.clone()
+    if h.len() == 0 {
+        a.screen.hint = "Asking ${a.tasks[a.at].side.title()} for its models…"
+        a.wanted = .Models
+        return
+    }
+    let rows: Vec<capillary.screen.Row> = []
+    for m in h { rows.push(.{ source: .Model { id: m.id.clone() }, title: m.title.clone(), detail: m.detail.clone(), mark: " " }) }
+    a.screen.list = .Some(.{ prompt: "Which model? Its next turn uses it", rows })
+}
+
+/// The levels the chosen model knows.
+fn open_efforts(mut a: App, model: str) {
+    let rows: Vec<capillary.screen.Row> = []
+    for m in a.tasks[a.at].half(a.tasks[a.at].side).models {
+        if m.id != model { continue }
+        for e in m.efforts { rows.push(.{ source: .Effort { level: e.clone() }, title: e.clone(), detail: "", mark: " " }) }
+    }
+    if rows.len() > 0 { a.screen.list = .Some(.{ prompt: "How hard should it think? Esc leaves this as it is", rows }) }
+}
+
+fn open_commands(mut a: App, mut orders: Vec<capillary.task.Order>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let side = a.tasks[a.at].side
+    prepare(mut a, side)
+    a.tasks[a.at].wake(side, mut orders)
+    let rows: Vec<capillary.screen.Row> = []
+    for k in a.tasks[a.at].half(a.tasks[a.at].side).commands {
+        rows.push(.{ source: .Words { text: "${k.name} " }, title: k.name.clone(), detail: k.detail.clone(), mark: " " })
+    }
+    if rows.len() == 0 {
+        a.screen.hint = "Asking ${a.tasks[a.at].side.title()} for its commands…"
+        a.wanted = .Commands
+        return
+    }
+    a.screen.list = .Some(.{ prompt: "Commands and skills of ${a.tasks[a.at].side.title()}", rows })
+}
+
+/// Offers the project's files: what git knows of, without what it ignores.
+fn open_files(mut a: App) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for x in ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"] { std.sys.arg(mut cmd, x) }
+    std.sys.in_dir(mut cmd, a.tasks[a.at].folder)
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out = std.sys.Process.run(cmd) catch { _ => {
+        let _ = a.screen.input.insert("@")
+        return
+    } }
+    let rows: Vec<capillary.screen.Row> = []
+    for f in out.stdout.split("\u{0}") {
+        if !f.is_empty() { rows.push(.{ source: .Words { text: "@$f " }, title: f.clone(), detail: "", mark: " " }) }
+    }
+    a.screen.list = .Some(.{ prompt: "Which file?", rows })
+}
+
+/// Goes to the chosen row, bringing the task back from its files if it is not open.
+fn choose(mut a: App, source: capillary.screen.Source, mut orders: Vec<capillary.task.Order>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    match source {
+        .Model { id } => {
+            a.tasks[a.at].choose(id, "", mut orders)
+            open_efforts(mut a, id)
+        }
+        .Effort { level } => a.tasks[a.at].choose("", level, mut orders),
+        .Words { text } => { let _ = a.screen.input.insert(text) }
+        .Helper { id } => a.tasks[a.at].stop_helper(id, mut orders),
+        .Copy => begin_copy(mut a),
+        .Here => begin_in(mut a, home_of(a.tasks[a.at]), .None),
+        .Open { slot } => show(mut a, slot),
+        .Saved { id } => {
+            for c in capillary.store.cards() {
+                if c.id != id { continue }
+                let .Some(slot) = room(a) else {
+                    a.screen.hint = "All $SLOTS places are in use; stop a task first"
+                    return
+                }
+                let t = capillary.store.open(c, slot) catch { _ => {
+                    a.screen.hint = "That task's file cannot be read"
+                    return
+                } }
+                let there = std.sys.Fs.exists(t.folder) catch { std.sys.IoError { .. } => false }
+                if !there {
+                    let .Some(tree) = t.tree.clone() else {
+                        a.screen.hint = "Its folder is gone: ${t.folder}"
+                        return
+                    }
+                    t.move_to(tree.origin, mut orders)
+                    t.talk.add(capillary.talk.note("The copy this task worked in is gone. It goes on in the project itself."))
+                }
+                t.album = capillary.store.album(t.id, t.folder)
+                put(mut a, move t)
+                return
+            }
+        }
+    }
+}
+
+/// Works out what undoing the last turn would change, and asks. `back` is false for doing it again.
+fn look_back(mut a: App, back: bool) needs { std.sys.Process, std.sys.Fs } {
+    let t = a.tasks[a.at]
+    if t.busy() {
+        a.screen.hint = "Stop the agent first"
+        return
+    }
+    let which = t.turn_to(back)
+    let .Some(album) = a.tasks[a.at].album.clone() else {
+        a.screen.hint = "Turns cannot be undone in this folder"
+        return
+    }
+    let .Some(at) = which else {
+        a.screen.hint = if back { "Nothing to undo" } else { "Nothing to put back" }
+        return
+    }
+    let shot = a.tasks[a.at].shots[at].clone()
+    let (from, to) = if back { (shot.after.clone(), shot.before.clone()) } else { (shot.before.clone(), shot.after.clone()) }
+    if from.is_empty() || to.is_empty() {
+        a.screen.hint = "One moment: the picture of this turn is still being taken"
+        return
+    }
+    let found = try {
+        let now = capillary.shots.take(album)?
+        let files: Vec<str> = []
+        for c in capillary.shots.compare(album, from, to)? { files.push(c.1.clone()) }
+        let clash: Vec<str> = []
+        for c in capillary.shots.compare(album, from, now)? { if files.contains(c.1) { clash.push(c.1.clone()) } }
+        Option.Some((now, files, clash))
+    } catch { capillary.shots.Trouble.Failed { why } => {
+        a.screen.hint = "Cannot undo: $why"
+        Option<(str, Vec<str>, Vec<str>)>.None
+    } }
+    let .Some((now, files, clash)) = found else { return }
+    if files.len() == 0 {
+        a.tasks[a.at].shots[at].undone = back
+        a.screen.hint = "That turn changed no files"
+        return
+    }
+    let title = a.tasks[a.at].talk.entries[shot.entry].text.clone()
+    a.screen.undo = .Some(.{ back, at, title, now, to, files, clash })
+}
+
+fn go_back(mut a: App, u: capillary.screen.Undo) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(album) = a.tasks[a.at].album else { return }
+    try { capillary.shots.restore(album, u.now, u.to, u.files)? } catch { capillary.shots.Trouble.Failed { why } => {
+        a.tasks[a.at].talk.add(capillary.talk.note("Undoing stopped halfway: $why"))
+        return
+    } }
+    a.tasks[a.at].turned(u.at, u.back, u.files.len())
+    a.unsaved[a.at] = true
+    keep(mut a, a.at)
+}
+
+/// The project's changes, for a handoff. Empty outside a git repository.
+fn changes(folder: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in ["--no-optional-locks", "diff", "HEAD", "--no-color", "--no-ext-diff", "--stat", "--patch"] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, folder)
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    // git's comparison leaves out files it was never told of.
+    let more = std.sys.command("git")
+    for a in ["ls-files", "--others", "--exclude-standard"] { std.sys.arg(mut more, a) }
+    std.sys.in_dir(mut more, folder)
+    std.sys.timeout(mut more, 3_000_000_000)
+    let fresh = std.sys.Process.run(more) catch { _ => return out.stdout }
+    if fresh.stdout.trim().is_empty() { return out.stdout }
+    "New files:\n${capillary.talk.shorten(fresh.stdout, 4000)}\n${out.stdout}"
+}

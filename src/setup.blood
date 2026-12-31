@@ -1,0 +1,397 @@
+/// Finds the skills, MCP servers and instructions that are set up for one agent but not for the
+/// other, and puts them in the form the other takes. Neither program's own files are changed.
+namespace capillary.setup
+
+/// What one agent lacks and the other has, in the form its program takes. `servers` can hold
+/// secrets: it goes to the program and nowhere else.
+@derive(Eq)
+pub struct Extra {
+    words: str = ""
+    /// The inside of a JSON object, one member for each MCP server.
+    servers: str = ""
+    /// A folder of links to skills, or empty.
+    skills: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Skill, Server, Words }
+
+/// One thing that is set up, and for whom. `lent` means that Capillary gives it to the agent that
+/// lacks it. `note` says why it does not.
+@derive(Eq, Show)
+pub struct Item { kind: Kind, name: str, place: str, claude: bool, codex: bool, lent: bool = false, note: str = "" }
+
+pub struct Found { items: Vec<Item>, claude: Extra, codex: Extra }
+
+/// Instructions longer than this are cut, so that they leave room to work.
+priv const MOST_WORDS: u64 = 32 * 1024
+
+/// Looks at everything that counts in `project`. Links to skills are made in `links`, which is
+/// Capillary's own. `codex` is false when that program is missing.
+pub fn gather(project: str, home: str, links: str, codex: bool) -> Found needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let found: Found = .{ items: [], claude: Extra {}, codex: Extra {} }
+    skills(project, home, links, mut found)
+    let ours = claude_servers(project, home)
+    let theirs: Vec<Server> = if codex { codex_servers(project) } else { [] }
+    share_servers(ours, theirs, mut found)
+    words(project, home, mut found)
+    found
+}
+
+// Skills: folders that hold a SKILL.md.
+
+priv struct Skill { name: str, path: str }
+
+priv fn skills_in(dir: str, mut out: Vec<Skill>) needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for f in list {
+        let path = std.path.join(dir, f.name)
+        let is_skill = std.sys.Fs.exists(std.path.join(path, "SKILL.md")) catch { std.sys.IoError { .. } => false }
+        if is_skill && !has(out, f.name) { out.push(.{ name: f.name.clone(), path }) }
+    }
+}
+
+priv fn has(list: Vec<Skill>, name: str) -> bool {
+    for s in list { if s.name == name { return true } }
+    false
+}
+
+/// The folders of the plugins that are switched on in Claude Code.
+priv fn plugin_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let on = read(std.path.join(home, ".claude/settings.json"))
+    let all = read(std.path.join(home, ".claude/plugins/installed_plugins.json"))
+    if on.is_empty() || all.is_empty() { return out }
+    let on_bytes = std.bytes.of_str(on)
+    let all_bytes = std.bytes.of_str(all)
+    try {
+        let enabled = std.json.Cursor.new(on_bytes.view_of()).opt_field("enabledPlugins")?
+        let plugins = std.json.Cursor.new(all_bytes.view_of()).opt_field("plugins")?
+        if enabled is .Some(e) {
+            if plugins is .Some(found) {
+                let list = found
+                while list.next_field()? is .Some(p) {
+                    if !e.bool_or(p.key_str()?, false)? { continue }
+                    let places = p.value
+                    if places.next_elem()? is .Some(first) { out.push(first.str_or("installPath", "")?) }
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+priv fn skills(project: str, home: str, links: str, mut found: Found) needs { std.sys.Fs } {
+    let ours: Vec<Skill> = []
+    let theirs: Vec<Skill> = []
+    skills_in(std.path.join(project, ".claude/skills"), mut ours)
+    skills_in(std.path.join(home, ".claude/skills"), mut ours)
+    for p in plugin_folders(home) { skills_in(std.path.join(p, "skills"), mut ours) }
+    for d in [".agents/skills", ".codex/skills"] {
+        skills_in(std.path.join(project, d), mut theirs)
+        skills_in(std.path.join(home, d), mut theirs)
+    }
+    let for_codex: Vec<Skill> = []
+    let for_claude: Vec<Skill> = []
+    for s in ours {
+        let both = has(theirs, s.name)
+        if !both { for_codex.push(.{ name: s.name.clone(), path: s.path.clone() }) }
+        found.items.push(.{ kind: .Skill, name: s.name.clone(), place: s.path.clone(), claude: true, codex: both, lent: !both })
+    }
+    for s in theirs {
+        if has(ours, s.name) { continue }
+        for_claude.push(.{ name: s.name.clone(), path: s.path.clone() })
+        found.items.push(.{ kind: .Skill, name: s.name.clone(), place: s.path.clone(), claude: false, codex: true, lent: true })
+    }
+    found.codex.skills = link_all(std.path.join(links, "codex"), "", for_codex)
+    found.claude.skills = link_all(std.path.join(links, "claude"), "skills", for_claude)
+    if !found.claude.skills.is_empty() {
+        // Claude Code takes skills for one session as a plugin.
+        let about = std.path.join(found.claude.skills, ".claude-plugin")
+        std.sys.Fs.make_dir_all(about) catch { std.sys.IoError { .. } => {} }
+        let text = r#"{"name":"codex-skills","version":"0.1.0","description":"Skills set up for Codex, lent by Capillary"}"#
+        std.sys.write_text(std.path.join(about, "plugin.json"), text) catch { std.sys.IoError { .. } => { found.claude.skills = "" } }
+    }
+}
+
+/// Fills `dir`/`inside` with links to `list` and nothing else. Returns `dir`, or empty when there is nothing to link.
+priv fn link_all(dir: str, inside: str, list: Vec<Skill>) -> str needs { std.sys.Fs } {
+    let at = if inside.is_empty() { dir.clone() } else { std.path.join(dir, inside) }
+    // Only links are taken away, one by one, so that nothing they point to can be touched.
+    let old = std.sys.Fs.list(at) catch { std.sys.IoError { .. } => [] }
+    for f in old {
+        let path = std.path.join(at, f.name)
+        let is_link = try { let _ = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { .. } => false }
+        if is_link { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
+    }
+    if list.len() == 0 { return "" }
+    std.sys.Fs.make_dir_all(at) catch { std.sys.IoError { .. } => return "" }
+    for s in list { std.sys.Fs.symlink(s.path, std.path.join(at, s.name)) catch { std.sys.IoError { .. } => {} } }
+    dir.clone()
+}
+
+// MCP servers.
+
+/// `url` is empty for a server that is a program.
+struct Server {
+    name: str
+    place: str
+    command: str = ""
+    args: Vec<str> = []
+    env: Vec<(str, str)> = []
+    url: str = ""
+    headers: Vec<(str, str)> = []
+    note: str = ""
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+}
+
+/// Claude Code's servers: the user's, this project's own, and those of `.mcp.json` the user has agreed to.
+priv fn claude_servers(project: str, home: str) -> Vec<Server> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Server> = []
+    let agreed: Vec<str> = []
+    let all_agreed = false
+    let own = read(std.path.join(home, ".claude.json"))
+    if !own.is_empty() {
+        let bytes = std.bytes.of_str(own)
+        try {
+            let top = std.json.Cursor.new(bytes.view_of())
+            if top.opt_field("projects")? is .Some(projects) {
+                if projects.opt_field(project)? is .Some(here) {
+                    if here.opt_field("mcpServers")? is .Some(list) { read_servers(list, "Claude Code, this project", mut out)? }
+                    if here.opt_field("enabledMcpjsonServers")? is .Some(found) {
+                        let names = found
+                        while names.next_elem()? is .Some(n) { agreed.push(n.as_str()?) }
+                    }
+                }
+            }
+            if top.opt_field("mcpServers")? is .Some(list) { read_servers(list, "Claude Code", mut out)? }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    let settings = read(std.path.join(home, ".claude/settings.json"))
+    if !settings.is_empty() {
+        let bytes = std.bytes.of_str(settings)
+        all_agreed = std.json.Cursor.new(bytes.view_of()).bool_or("enableAllProjectMcpServers", false) catch { std.json.Bad { .. } => false }
+    }
+    let shared = read(std.path.join(project, ".mcp.json"))
+    if !shared.is_empty() {
+        let bytes = std.bytes.of_str(shared)
+        let more: Vec<Server> = []
+        try {
+            if std.json.Cursor.new(bytes.view_of()).opt_field("mcpServers")? is .Some(list) { read_servers(list, ".mcp.json", mut more)? }
+        } catch { std.json.Bad { .. } => {} }
+        for s in move more {
+            // Files that came with the project do not get to start programs by themselves.
+            if !all_agreed && !agreed.contains(s.name) { s.note = "not agreed to in Claude Code" }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn read_servers(list: std.json.Cursor, place: str, mut out: Vec<Server>) needs { std.sys.Env } fails { std.json.Bad } {
+    let all = list
+    while all.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        let known = false
+        for s in out { if s.name == name { known = true } }
+        if known { continue }
+        let v = f.value
+        let kind = v.str_or("type", "")?
+        let s: Server = .{ name, place: place.clone(), command: expand(v.str_or("command", "")?), url: expand(v.str_or("url", "")?) }
+        if v.opt_field("args")? is .Some(found) {
+            let args = found
+            while args.next_elem()? is .Some(a) { s.args.push(expand(a.as_str()?)) }
+        }
+        s.env = pairs(v, "env")?
+        s.headers = pairs(v, "headers")?
+        if kind == "sse" || kind == "ws" { s.note = "Codex cannot use this kind ($kind)" }
+        else if s.command.is_empty() && s.url.is_empty() { s.note = "not a kind Capillary knows" }
+        out.push(s)
+    }
+}
+
+priv fn pairs(v: std.json.Cursor, field: str) -> Vec<(str, str)> needs { std.sys.Env } fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    if v.opt_field(field)? is .Some(found) {
+        if found.kind()? != .Object { return out }
+        let list = found
+        while list.next_field()? is .Some(f) { out.push((f.key_str()?, expand(f.value.as_str()?))) }
+    }
+    out
+}
+
+/// Puts in the variables that Claude Code allows in these files: `$${NAME}` and `$${NAME:-otherwise}`.
+fn expand(text: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let rest = text.clone()
+    while true {
+        let at = rest.find("$${") ?? {
+            out.push(rest)
+            return out
+        }
+        let end = rest[at..rest.len()].find("}") ?? {
+            out.push(rest)
+            return out
+        }
+        out.push(rest[0..at])
+        let inside = rest[at + 2..at + end].clone()
+        let cut = inside.find(":-") ?? inside.len()
+        let otherwise = if cut < inside.len() { inside[cut + 2..inside.len()].clone() } else { "" }
+        let name = inside[0..cut].clone()
+        out.push(std.sys.Env.var(name) ?? otherwise)
+        rest = rest[at + end + 1..rest.len()].clone()
+    }
+    out
+}
+
+/// Codex tells its servers itself, so its own file format need not be known here.
+priv fn codex_servers(project: str) -> Vec<Server> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("codex")
+    for a in ["mcp", "list", "--json"] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, project)
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    read_codex_servers(out.stdout) catch { std.json.Bad { .. } => [] }
+}
+
+fn read_codex_servers(text: str) -> Vec<Server> needs { std.sys.Env } fails { std.json.Bad } {
+    let out: Vec<Server> = []
+    let bytes = std.bytes.of_str(text)
+    let list = std.json.Cursor.new(bytes.view_of())
+    while list.next_elem()? is .Some(x) {
+        if !x.bool_or("enabled", true)? { continue }
+        let t = x.field("transport")?
+        let s: Server = .{ name: x.str_or("name", "")?, place: "Codex", command: t.str_or("command", "") catch { std.json.Bad { .. } => "" }, url: t.str_or("url", "") catch { std.json.Bad { .. } => "" } }
+        if t.opt_field("args")? is .Some(found) {
+            let args = found
+            if args.kind()? == .Array { while args.next_elem()? is .Some(a) { s.args.push(a.as_str()?) } }
+        }
+        s.env = pairs(t, "env")?
+        s.headers = pairs(t, "http_headers")?
+        // These two name variables that hold the value.
+        for p in pairs(t, "env_http_headers")? { if std.sys.Env.var(p.1) is .Some(v) { s.headers.push((p.0.clone(), v)) } }
+        let bearer = t.str_or("bearer_token_env_var", "") catch { std.json.Bad { .. } => "" }
+        if !bearer.is_empty() { if std.sys.Env.var(bearer) is .Some(v) { s.headers.push(("Authorization", "Bearer $v")) } }
+        out.push(s)
+    }
+    out
+}
+
+priv fn share_servers(ours: Vec<Server>, theirs: Vec<Server>, mut found: Found) {
+    for s in ours {
+        let both = is_among(theirs, s.name)
+        let lent = !both && s.note.is_empty()
+        if lent { add(mut found.codex.servers, for_codex(s)) }
+        found.items.push(.{ kind: .Server, name: s.name.clone(), place: s.place.clone(), claude: s.place != ".mcp.json" || s.note.is_empty(), codex: both, lent, note: s.note.clone() })
+    }
+    for s in theirs {
+        if is_among(ours, s.name) { continue }
+        add(mut found.claude.servers, for_claude(s))
+        found.items.push(.{ kind: .Server, name: s.name.clone(), place: s.place.clone(), claude: false, codex: true, lent: true })
+    }
+}
+
+priv fn is_among(list: Vec<Server>, name: str) -> bool {
+    for s in list { if s.name == name { return true } }
+    false
+}
+
+priv fn add(mut to: str, member: str) {
+    if !to.is_empty() { to.push(",") }
+    to.push(member)
+}
+
+priv fn object(list: Vec<(str, str)>) -> str {
+    let s = "{"
+    for i in 0..list.len() {
+        if i > 0 { s.push(",") }
+        s.push("${std.json.encode(list[i].0)}:${std.json.encode(list[i].1)}")
+    }
+    s.push("}")
+    s
+}
+
+fn for_codex(s: Server) -> str {
+    let name = std.json.encode(plain(s.name))
+    if !s.url.is_empty() { return "$name:{\"url\":${std.json.encode(s.url)},\"http_headers\":${object(s.headers)}}" }
+    "$name:{\"command\":${std.json.encode(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${object(s.env)}}"
+}
+
+fn for_claude(s: Server) -> str {
+    let name = std.json.encode(plain(s.name))
+    if !s.url.is_empty() { return "$name:{\"type\":\"http\",\"url\":${std.json.encode(s.url)},\"headers\":${object(s.headers)}}" }
+    "$name:{\"command\":${std.json.encode(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${object(s.env)}}"
+}
+
+/// Both programs refuse other characters in a server's name.
+priv fn plain(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        out.push(if fine { name[i..i + 1] } else { "_" })
+    }
+    out
+}
+
+// Instructions.
+
+/// Claude Code only reads CLAUDE.md and Codex only AGENTS.md: for the user, and from the project's
+/// folder up to the top of its repository.
+priv fn words(project: str, home: str, mut found: Found) needs { std.sys.Fs } {
+    share_words(std.path.join(home, ".claude/CLAUDE.md"), std.path.join(home, ".codex/AGENTS.md"), mut found)
+    let folders: Vec<str> = []
+    let at = project.clone()
+    while true {
+        folders.push(at.clone())
+        let top = std.sys.Fs.exists(std.path.join(at, ".git")) catch { std.sys.IoError { .. } => false }
+        let up = std.path.parent(at) ?? ""
+        // Without a repository around it, only the project's folder itself counts.
+        if top { break }
+        if up.is_empty() || up == at || at == home {
+            folders.truncate(1)
+            break
+        }
+        at = up
+    }
+    let i = folders.len()
+    while i > 0 {
+        i -= 1
+        let ours = std.path.join(folders[i], "CLAUDE.md")
+        let is_there = std.sys.Fs.exists(ours) catch { std.sys.IoError { .. } => false }
+        share_words(if is_there { ours } else { std.path.join(folders[i], ".claude/CLAUDE.md") }, std.path.join(folders[i], "AGENTS.md"), mut found)
+    }
+}
+
+/// Gives each file to the agent that does not read it, unless the other file says the same or refers to it.
+priv fn share_words(ours: str, theirs: str, mut found: Found) needs { std.sys.Fs } {
+    let a = read(ours)
+    let b = read(theirs)
+    let same = !a.trim().is_empty() && a == b
+    if !a.trim().is_empty() {
+        let covered = same || b.contains("CLAUDE.md") || only_refers(a)
+        if !covered { tell(mut found.codex.words, ours, a) }
+        found.items.push(.{ kind: .Words, name: std.path.file_name(ours) ?? "", place: ours.clone(), claude: true, codex: covered, lent: !covered })
+    }
+    if !b.trim().is_empty() {
+        let covered = same || a.contains("AGENTS.md")
+        if !covered { tell(mut found.claude.words, theirs, b) }
+        found.items.push(.{ kind: .Words, name: std.path.file_name(theirs) ?? "", place: theirs.clone(), claude: covered, codex: true, lent: !covered })
+    }
+}
+
+/// Whether a CLAUDE.md holds nothing but a pointer to AGENTS.md, which Codex reads anyway.
+priv fn only_refers(text: str) -> bool {
+    for l in text.lines() { if !l.trim().is_empty() && !(l.trim().starts_with("@") && l.contains("AGENTS.md")) { return false } }
+    true
+}
+
+priv fn tell(mut to: str, path: str, text: str) {
+    let room = MOST_WORDS - std.num.min(MOST_WORDS, to.len())
+    if room < 200 { return }
+    if to.is_empty() { to.push("The user keeps these instructions for coding agents in files that you do not read by yourself.\n") }
+    to.push("\nFrom $path:\n${capillary.talk.shorten(text.trim(), room)}\n")
+}

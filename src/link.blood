@@ -3,7 +3,7 @@
 namespace capillary.link
 
 /// How many programs can run at once: two for each of eight sessions.
-pub const LINES: u64 = 16
+pub const LINES: u64 = 24
 
 /// A program to start. `run` tells apart the programs that ran on the same line one after another.
 @derive(Eq, Show)

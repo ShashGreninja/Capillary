@@ -22,9 +22,14 @@ pub fn read(line: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad
 }
 
 priv fn read_system(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
-    if m.str_or("subtype", "")? == "init" {
-        out.push(.Ready { session: m.str_or("session_id", "")?, model: m.str_or("model", "")? })
-        out.push(.TurnStarted { id: "" })
+    match m.str_or("subtype", "")? {
+        "init" => {
+            out.push(.Ready { session: m.str_or("session_id", "")?, model: m.str_or("model", "")? })
+            out.push(.TurnStarted { id: "" })
+        }
+        "task_started" => out.push(.Helper { id: m.str_or("task_id", "")?, act: m.str_or("tool_use_id", "") catch { _ => "" } }),
+        "task_notification" => out.push(.HelperEnded { id: m.str_or("task_id", "")? }),
+        _ => {}
     }
 }
 
@@ -85,15 +90,77 @@ priv fn plain(content: std.json.Cursor) -> str fails { std.json.Bad } {
     text
 }
 
+/// The tool Capillary itself offers, as Claude Code names it.
+priv const HAND_OVER: str = "mcp__capillary__ask_codex"
+
 priv fn read_request(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
     let r = m.field("request")?
-    if r.str_or("subtype", "")? != "can_use_tool" { return }
-    let input = r.field("input")?
-    let (verb, target, detail) = describe(r.str_or("tool_name", "")?, input)?
-    out.push(.Asks { ask: .{
-        token: m.str_or("request_id", "")?, act: r.str_or("tool_use_id", "")?, verb, target, detail,
-        input: std.text.from_utf8_slice(input.raw()?) ?? "{}",
-    } })
+    let token = m.str_or("request_id", "")?
+    match r.str_or("subtype", "")? {
+        "can_use_tool" => {
+            let tool = r.str_or("tool_name", "")?
+            let input = r.field("input")?
+            let (verb, target, detail) = describe(tool, input)?
+            let ask: capillary.event.Ask = .{
+                token, act: r.str_or("tool_use_id", "")?, verb, target, detail, input: std.text.from_utf8_slice(input.raw()?) ?? "{}",
+                queries: if tool == "AskUserQuestion" { read_queries(input)? } else { [] },
+            }
+            // The user is asked when the call itself comes.
+            if tool == HAND_OVER { out.push(.Owed { line: allow(ask) }) } else { out.push(.Asks { ask }) }
+        }
+        "mcp_message" => read_call(token, r.field("message")?, mut out)?,
+        other => {
+            let why = std.json.encode("Capillary does not know $other.")
+            out.push(.Owed { line: "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":${std.json.encode(token)},\"error\":$why}}\n" })
+        }
+    }
+}
+
+priv fn read_queries(input: std.json.Cursor) -> Vec<capillary.event.Query> fails { std.json.Bad } {
+    let out: Vec<capillary.event.Query> = []
+    let list = input.field("questions")?
+    while list.next_elem()? is .Some(q) {
+        let options: Vec<(str, str)> = []
+        let choices = q.field("options")?
+        while choices.next_elem()? is .Some(o) { options.push((o.str_or("label", "")?, o.str_or("description", "")?)) }
+        let text = q.str_or("question", "")?
+        out.push(.{ id: text.clone(), text, options, many: q.bool_or("multiSelect", false)? })
+    }
+    out
+}
+
+/// Capillary's own tool is served over the same lines, in the Model Context Protocol.
+priv fn read_call(token: str, message: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let call = if message.opt_field("id")? is .Some(id) { std.text.from_utf8_slice(id.raw()?) ?? "0" } else { "0" }
+    match message.str_or("method", "")? {
+        "initialize" => {
+            let version = message.field("params")?.str_or("protocolVersion", "2025-06-18")?
+            out.push(.Owed { line: result(token, call, "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"capillary\",\"version\":\"0.1.0\"}}") })
+        }
+        "tools/list" => {
+            let about = std.json.encode(about_handing_over(.Codex))
+            out.push(.Owed { line: result(token, call, "{\"tools\":[{\"name\":\"ask_codex\",\"description\":$about,\"inputSchema\":$TASK_SCHEMA}]}") })
+        }
+        "tools/call" => {
+            let p = message.field("params")?
+            let act = if p.opt_field("_meta")? is .Some(meta) { meta.str_or("claudecode/toolUseId", "") catch { _ => "" } } else { "" }
+            out.push(.Called { token: token.clone(), call, act, task: p.field("arguments")?.str_or("task", "")? })
+        }
+        _ => out.push(.Owed { line: result(token, call, "{}") }),
+    }
+}
+
+pub const TASK_SCHEMA: str = r#"{"type":"object","properties":{"task":{"type":"string","description":"Everything the other agent needs to know: it has not seen this conversation."}},"required":["task"],"additionalProperties":false}"#
+
+pub fn about_handing_over(to: capillary.event.Side) -> str {
+    "Hands one self-contained subtask to ${to.title()}, another coding agent, and returns its answer. It works in this same folder while you wait, and can read and change files as far as you can. Use it when the user asks for ${to.title()}, or when a second, independent look is worth the wait."
+}
+
+priv fn result(token: str, call: str, body: str) -> str { reply(token, "{\"mcp_response\":{\"jsonrpc\":\"2.0\",\"id\":$call,\"result\":$body}}") }
+
+/// Answers a `Called`.
+pub fn hand_back(token: str, call: str, ok: bool, text: str) -> str {
+    result(token, call, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":${!ok}}")
 }
 
 priv fn read_answer(r: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
@@ -150,9 +217,21 @@ pub fn describe(tool: str, input: std.json.Cursor) -> (str, str, str) fails { st
         "WebFetch" => ("Fetch", input.str_or("url", "")?, input.str_or("prompt", "")?),
         "WebSearch" => ("Look up", input.str_or("query", "")?, ""),
         "Task" | "Agent" => ("Helper", input.str_or("description", "")?, input.str_or("prompt", "")?),
+        "mcp__capillary__ask_codex" => ("Ask Codex", input.str_or("task", "")?, ""),
+        "ExitPlanMode" => ("Plan", "", input.str_or("plan", "")?),
+        "AskUserQuestion" => ("Question", "", ""),
+        "ToolSearch" => ("Look for tools", input.str_or("query", "")?, ""),
         "Skill" => ("Skill", input.str_or("skill", "")?, input.str_or("args", "")?),
-        _ => (tool.clone(), "", std.text.from_utf8_slice(input.raw()?) ?? ""),
+        _ => (plain_name(tool), "", std.text.from_utf8_slice(input.raw()?) ?? ""),
     }
+}
+
+/// `mcp__github__get_issue` as `github: get_issue`.
+priv fn plain_name(tool: str) -> str {
+    if !tool.starts_with("mcp__") { return tool.clone() }
+    let rest = tool[5..tool.len()]
+    let at = rest.find("__") ?? return tool.clone()
+    "${rest[0..at]}: ${rest[at + 2..rest.len()]}"
 }
 
 priv fn change(old: str, new: str) -> str {
@@ -169,7 +248,22 @@ pub fn say(text: str) -> str {
 }
 
 /// The first line to send. Its answer lists the models, commands and helpers there are.
-pub fn hello(request: str) -> str { control(request, "\"subtype\":\"initialize\"") }
+/// `words` are instructions to add, and `hands_over` offers the tool that asks Codex.
+pub fn hello(request: str, words: str = "", hands_over: bool = false) -> str {
+    let body = "\"subtype\":\"initialize\""
+    if !words.is_empty() { body.push(",\"appendSystemPrompt\":${std.json.encode(words)}") }
+    if hands_over { body.push(",\"sdkMcpServers\":[\"capillary\"]") }
+    control(request, body)
+}
+
+/// Adds MCP servers for this session. They go over the pipe, so that no secret is in a file or in
+/// the arguments, which other users can see.
+pub fn servers(request: str, inside: str, hands_over: bool) -> str {
+    let own = if hands_over { ",\"capillary\":{\"type\":\"sdk\",\"name\":\"capillary\"}" } else { "" }
+    control(request, "\"subtype\":\"mcp_set_servers\",\"servers\":{$inside$own}")
+}
+
+pub fn stop_helper(request: str, id: str) -> str { control(request, "\"subtype\":\"stop_task\",\"task_id\":${std.json.encode(id)}") }
 
 /// The models and commands in the answer to `hello`.
 pub fn read_lists(body: str) -> (Vec<capillary.event.Model>, Vec<capillary.event.Command>) fails { std.json.Bad } {
@@ -222,6 +316,18 @@ pub fn allow(ask: capillary.event.Ask) -> str {
     reply(ask.token, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
 }
 
+/// Gives the user's choices, one text for each of the ask's queries.
+pub fn choose(ask: capillary.event.Ask, answers: Vec<str>) -> str {
+    let all = ""
+    for i in 0..std.num.min(answers.len(), ask.queries.len()) {
+        if i > 0 { all.push(",") }
+        all.push("${std.json.encode(ask.queries[i].id)}:${std.json.encode(answers[i])}")
+    }
+    // The input comes back as it was, with the answers added.
+    let end = ask.input.rfind("}") ?? return refuse(ask, "")
+    reply(ask.token, "{\"behavior\":\"allow\",\"updatedInput\":${ask.input[0..end]},\"answers\":{$all}}}")
+}
+
 pub fn refuse(ask: capillary.event.Ask, reason: str) -> str {
     let message = std.json.encode(if reason.is_empty() { "The user refused this." } else { reason.clone() })
     reply(ask.token, "{\"behavior\":\"deny\",\"message\":$message}")
@@ -233,7 +339,7 @@ priv fn reply(token: str, body: str) -> str {
 }
 
 /// How to start Claude Code. Empty strings leave a choice to Claude Code itself.
-pub struct Start { mode: str = "manual", model: str = "", effort: str = "", resume: str = "" }
+pub struct Start { mode: str = "manual", model: str = "", effort: str = "", resume: str = "", skills: str = "" }
 
 pub fn arguments(s: Start) -> Vec<str> {
     let args: Vec<str> = [
@@ -248,6 +354,10 @@ pub fn arguments(s: Start) -> Vec<str> {
     if !s.effort.is_empty() {
         args.push("--effort")
         args.push(s.effort.clone())
+    }
+    if !s.skills.is_empty() {
+        args.push("--plugin-dir")
+        args.push(s.skills.clone())
     }
     if !s.resume.is_empty() {
         args.push("--resume")

@@ -1,0 +1,48 @@
+/// Finds the programs Capillary runs, and tells whether they can be used.
+namespace capillary.programs
+
+/// Where `name` is on the user's PATH.
+pub fn find(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !dir.starts_with("/") { continue }
+        let path = std.path.join(dir, name)
+        let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if there { return .Some(path) }
+    }
+    .None
+}
+
+/// What a program prints, or nothing if it fails. Some of them print to stderr what others print to stdout.
+priv fn ask(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 15_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    match out.status {
+        .Code { code } => if code != 0 { return .None },
+        _ => return .None,
+    }
+    .Some(if out.stdout.trim().is_empty() { out.stderr.trim().clone() } else { out.stdout.trim().clone() })
+}
+
+pub struct Health { name: str, ok: bool, about: str, fix: str = "" }
+
+/// Looks at everything a new user needs. Accounts are not named: only whether there is a login.
+pub fn check() -> Vec<Health> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<Health> = []
+    out.push(health("Claude Code", "claude", ["auth", "status"], "claude auth login", "https://claude.com/claude-code"))
+    out.push(health("Codex", "codex", ["login", "status"], "codex login", "https://developers.openai.com/codex"))
+    out.push(match ask("git", ["--version"]) {
+        .Some(v) => .{ name: "git", ok: true, about: v },
+        .None => .{ name: "git", ok: false, about: "not found; turns cannot be undone without it", fix: "install git" },
+    })
+    out
+}
+
+priv fn health(title: str, program: str, login: [str], sign_in: str, home: str) -> Health needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if find(program) is .None { return .{ name: title.clone(), ok: false, about: "not installed", fix: "see $home" } }
+    let version = ask(program, ["--version"]) ?? "unknown version"
+    let signed = ask(program, login)
+    if signed is .None { return .{ name: title.clone(), ok: false, about: "$version, not signed in", fix: sign_in.clone() } }
+    .{ name: title.clone(), ok: true, about: "$version, signed in" }
+}

@@ -1,0 +1,50 @@
+namespace capillary.tree
+
+priv fn repository(root: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let p = std.path.join(root, "project")
+    std.sys.Fs.make_dir_all(std.path.join(p, "sub"))?
+    std.sys.write_text(std.path.join(p, "sub/a"), "one\n")?
+    let _ = git(p, ["init", "--quiet"])?
+    let _ = git(p, ["add", "--all"])?
+    let _ = git(p, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "first"])?
+    p
+}
+
+test "changes made in a copy reach the project only when applied" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let root = tmp.path().clone()
+        defer tmp.close()?
+        let p = repository(root)?
+        assert can(p)
+        assert !can(root)
+        let (t, folder) = make(std.path.join(p, "sub"), std.path.join(root, "copy"))?
+        assert folder == std.path.join(root, "copy/sub")
+        std.sys.write_text(std.path.join(folder, "a"), "two\n")?
+        std.sys.write_text(std.path.join(folder, "new"), "x\n")?
+        assert std.sys.Fs.read_text(std.path.join(p, "sub/a"))? == "one\n"
+        apply(t)?
+        assert std.sys.Fs.read_text(std.path.join(p, "sub/a"))? == "two\n"
+        assert std.sys.Fs.read_text(std.path.join(p, "sub/new"))? == "x\n"
+        discard(t)?
+        assert !std.sys.Fs.exists(t.root)?
+    }
+}
+
+test "changes that do not fit change nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let root = tmp.path().clone()
+        defer tmp.close()?
+        let p = repository(root)?
+        let (t, folder) = make(p, std.path.join(root, "copy"))?
+        std.sys.write_text(std.path.join(folder, "sub/a"), "two\n")?
+        std.sys.write_text(std.path.join(folder, "b"), "x\n")?
+        std.sys.write_text(std.path.join(p, "sub/a"), "mine\n")?
+        let why = try { apply(t)?; "" } catch { Trouble.Failed { why } => why.clone() }
+        assert why.contains("sub/a")
+        assert std.sys.Fs.read_text(std.path.join(p, "sub/a"))? == "mine\n"
+        assert !std.sys.Fs.exists(std.path.join(p, "b"))?
+        assert std.sys.Fs.exists(folder)?
+    }
+}

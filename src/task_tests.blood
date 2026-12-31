@@ -31,7 +31,7 @@ test "the first words start the program, and later ones do not" {
     assert orders.len() == 2
     let .Start { job, .. } = orders[0] else { assert false; return }
     assert job.program == "claude"
-    assert orders[0] is .Start { line: 2, .. }
+    assert orders[0] is .Start { line: 3, .. }
     assert t.title == "add a flag"
     assert t.busy()
     let more: Vec<Order> = []
@@ -209,7 +209,7 @@ test "a new effort restarts Claude where it was, and late news of the old progra
     let t = worked()
     let orders: Vec<Order> = []
     t.choose("", "high", mut orders)
-    assert orders == [.Hang { line: 2 }]
+    assert orders == [.Hang { line: 3 }]
     t.say("go on", "", mut orders)
     let .Start { job, .. } = orders[1] else { assert false; return }
     assert job.args.contains("high")
@@ -230,4 +230,133 @@ test "the lists come from the programs themselves" {
     ])
     assert t.codex.models[0].efforts == ["low"]
     assert t.codex.commands == [.{ name: "$$ste", detail: "plain words" }]
+}
+
+/// Claude has asked to hand something over, and nobody has answered yet.
+priv fn asked_over() -> Task {
+    let t = worked()
+    t.both = true
+    let _ = hear_all(mut t, .Claude, [
+        .TurnStarted { id: "" }, .Began { act: .{ id: "d1", verb: "Ask Codex", target: "look" } },
+        .Called { token: "r3", call: "2", act: "d1", task: "look" },
+    ])
+    t
+}
+
+test "the other agent is lent out only when the user agrees" {
+    let t = asked_over()
+    assert t.questions.len() == 1
+    let no: Vec<Order> = []
+    t.answer(0, .No, "", mut no)
+    assert no.len() == 1
+    assert no[0] is .Say { line: 3, .. }
+    assert said(no).contains("does not want")
+    assert !t.loan.going
+}
+
+test "a lent agent works under the deed, and its last words go back" {
+    let t = asked_over()
+    t.mode = .ReadOnly
+    let orders: Vec<Order> = []
+    t.answer(0, .Always, "", mut orders)
+    let .Start { line, job } = orders[0] else { assert false; return }
+    assert line == 5
+    assert job.program == "codex"
+    // It may not do more than the one that asked, and cannot lend in turn.
+    assert job.first.contains("read-only")
+    assert !job.first.contains("dynamicTools")
+    let more: Vec<Order> = []
+    for e in [
+        capillary.event.Event.Ready { session: "x", model: "g" }, .Text { within: "", text: "let me see" }, .TextEnd { within: "" },
+        .Began { act: .{ id: "c1", verb: "Run", target: "ls" } }, .Done { act: "c1", ok: true, output: "" },
+        .Text { within: "", text: "It is fine." }, .TextEnd { within: "" },
+    ] { let _ = t.hear_loan(e, mut more) }
+    assert said(more).contains("Do only the subtask below")
+    for e in t.talk.entries { if e.side == .Codex { assert e.within == "d1" } }
+    let end: Vec<Order> = []
+    let _ = t.hear_loan(.TurnEnded { end: .Finished, note: "" }, mut end)
+    assert end[0] is .Say { line: 3, .. }
+    assert said(end).contains("It is fine.")
+    assert !said(end).contains("let me see")
+    assert end[1] == .Hang { line: 5 }
+    // The next time in this session nobody is asked.
+    let again = hear_all(mut t, .Claude, [.Called { token: "r4", call: "3", act: "d2", task: "again" }])
+    assert t.questions.len() == 0
+    assert again[0] is .Start { line: 5, .. }
+}
+
+test "stopping the agent ends the one it borrowed" {
+    let t = asked_over()
+    let orders: Vec<Order> = []
+    t.answer(0, .Once, "", mut orders)
+    let stop: Vec<Order> = []
+    t.stop(mut stop)
+    assert stop[1] == .Hang { line: 5 }
+    assert !t.loan.going
+    // News of the program that was let go changes nothing.
+    let late: Vec<Order> = []
+    t.lost_loan(1, "", mut late)
+    assert late.len() == 0
+}
+
+test "helpers can be listed and stopped" {
+    let t = worked()
+    let _ = hear_all(mut t, .Claude, [.TurnStarted { id: "" }, .Began { act: .{ id: "d1", verb: "Helper", target: "read the docs" } }, .Helper { id: "k1", act: "d1" }])
+    assert t.helpers() == [("k1", "Helper: read the docs")]
+    let orders: Vec<Order> = []
+    t.stop_helper("k1", mut orders)
+    assert said(orders).contains("stop_task")
+    let _ = hear_all(mut t, .Claude, [.HelperEnded { id: "k1" }])
+    assert t.helpers().len() == 0
+}
+
+test "questions with choices are answered one by one, and sent together" {
+    let t = worked()
+    let ask: capillary.event.Ask = .{ token: "r", act: "a", verb: "Question", target: "", input: "{\"questions\":[]}", queries: [
+        .{ id: "Colour?", text: "Colour?", options: [("Red", ""), ("Blue", "")] },
+        .{ id: "Sizes?", text: "Sizes?", options: [("S", ""), ("M", ""), ("L", "")], many: true },
+    ] }
+    let _ = hear_all(mut t, .Claude, [.Asks { ask }])
+    let orders: Vec<Order> = []
+    t.pick(9, mut orders)
+    t.pick(1, mut orders)
+    assert t.questions[0].at == 1
+    t.pick(2, mut orders)
+    t.pick(0, mut orders)
+    t.pick(1, mut orders)
+    t.pick(1, mut orders)
+    assert orders.len() == 0
+    t.confirm(mut orders)
+    assert t.questions.len() == 0
+    assert said(orders).contains("\"Colour?\":\"Blue\",\"Sizes?\":\"S, L\"")
+}
+
+test "a plan is shown, and agreeing to it lets the work begin" {
+    let t = worked()
+    let orders: Vec<Order> = []
+    t.set_mode(.Plan, mut orders)
+    assert said(orders).contains("\"plan\"")
+    let _ = hear_all(mut t, .Claude, [.Asks { ask: .{ token: "r", act: "a", verb: "Plan", target: "", detail: "1. Do it", input: "{}" } }])
+    assert t.talk.entries[t.talk.entries.len() - 1].text == "1. Do it"
+    t.answer(0, .Once, "", mut orders)
+    assert t.mode == .Ask
+}
+
+test "Codex is told when planning is over" {
+    let t = Task.new(0, "/w")
+    t.side = .Codex
+    t.mode = .Plan
+    let first: Vec<Order> = []
+    t.say("think", "", mut first)
+    let begun = hear_all(mut t, .Codex, [.Ready { session: "th", model: "g" }])
+    assert said(begun).contains("\"mode\":\"plan\"")
+    let _ = hear_all(mut t, .Codex, [.TurnStarted { id: "u" }, .TurnEnded { end: .Finished, note: "" }])
+    t.mode = .Ask
+    let next: Vec<Order> = []
+    t.say("go", "", mut next)
+    assert said(next).contains("\"mode\":\"default\"")
+    let _ = hear_all(mut t, .Codex, [.TurnStarted { id: "v" }, .TurnEnded { end: .Finished, note: "" }])
+    let last: Vec<Order> = []
+    t.say("more", "", mut last)
+    assert !said(last).contains("collaborationMode")
 }

@@ -2,7 +2,15 @@
 /// agents' words come in, `capillary.task` decides, and the resulting orders are carried out here.
 namespace capillary
 
-priv struct App {
+/// Which of the two programs are installed.
+@derive(Copy)
+struct Programs { claude: bool, codex: bool }
+
+/// A list the user asked for that a program still has to send.
+@derive(Copy, Eq)
+enum Wanted { Nothing, Models, Commands }
+
+struct App {
     screen: capillary.screen.Screen
     tasks: Vec<capillary.task.Task>
     at: u64 = 0
@@ -10,29 +18,106 @@ priv struct App {
     leaving: bool = false
     /// Tasks whose files are behind what is on the screen.
     unsaved: Vec<bool>
+    there: Programs
+    wanted: Wanted = .Nothing
 }
 
-/// Two programs each, and there are `capillary.link.LINES`.
-priv const SLOTS: u64 = capillary.link.LINES / 2
-
+const SLOTS: u64 = capillary.link.LINES / capillary.task.SEATS
 
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
-    } { start() }
+    } { command() }
 }
 
-priv fn start() -> u8
+const ABOUT: str = "Capillary: one terminal for Claude Code and Codex.
+
+  capillary [FOLDER]    work in FOLDER, or in this one
+  capillary -c          go on with the last task of this folder
+  capillary check       see whether everything it needs is there
+  capillary --version
+"
+
+priv fn command() -> u8
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
         terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
     }
 {
-    let here = std.sys.Fs.resolve(".") catch { _ => {
-        std.sys.Stdio.eprintln("capillary: this folder cannot be read.")
+    match std.sys.Env.arg(0) ?? "" {
+        "--help" | "-h" => {
+            say(ABOUT)
+            0
+        }
+        "--version" => {
+            say("capillary 0.1.0")
+            0
+        }
+        "check" => report(),
+        "-c" => start(".", true),
+        "" => start(".", false),
+        x => {
+            if x.starts_with("-") {
+                std.sys.Stdio.eprintln("capillary: there is no option $x\n\n$ABOUT")
+                2
+            } else { start(x, false) }
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => {} } }
+
+priv fn report() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let agents: u64 = 0
+    for h in capillary.programs.check() {
+        say("${if h.ok { "✓" } else { "✗" }} ${h.name}: ${h.about}")
+        if !h.fix.is_empty() { say("  → ${h.fix}") }
+        if h.ok && h.name != "git" { agents += 1 }
+    }
+    if agents == 0 {
+        say("\nCapillary needs at least one of Claude Code and Codex, signed in.")
+        return 1
+    }
+    if agents == 1 { say("\nCapillary works with one of them. Handing tasks over needs both.") }
+    0
+}
+
+priv fn start(folder: str, go_on: bool) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+        terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+    }
+{
+    let here = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("capillary: cannot open the folder $folder")
         return 1
     } }
-    let app: App = .{ screen: capillary.screen.Screen.new(), tasks: [fresh(0, here)], trusted: capillary.store.is_trusted(here), unsaved: Vec.filled<bool>(SLOTS, false) }
+    let inside = std.sys.Fs.list(here) catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("capillary: cannot open the folder $folder")
+        return 1
+    } }
+    let _ = inside
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("capillary: this needs a terminal, for both input and output.")
+        return 1
+    }
+    let there: Programs = .{ claude: capillary.programs.find("claude") is .Some(_), codex: capillary.programs.find("codex") is .Some(_) }
+    if !there.claude && !there.codex {
+        std.sys.Stdio.eprintln("capillary: neither Claude Code nor Codex is installed.\nRun `capillary check` to see what to do.")
+        return 1
+    }
+    let app: App = .{ screen: capillary.screen.Screen.new(), tasks: [fresh(0, here, there)], trusted: capillary.store.is_trusted(here), unsaved: Vec.filled<bool>(SLOTS, false), there }
+    if go_on {
+        app.screen.hint = "There is no saved task for this folder"
+        for c in capillary.store.cards() {
+            let project = if c.tree is .Some(t) { t.origin.clone() } else { c.folder.clone() }
+            if project != here { continue }
+            app.screen.hint = ""
+            let orders: Vec<capillary.task.Order> = []
+            choose(mut app, .Saved { id: c.id.clone() }, mut orders)
+            break
+        }
+    }
     let words = std.sync.Channel.unbounded<capillary.link.Word>()
     let posts: Vec<std.sync.Channel<capillary.link.Post>> = Vec.new_linear()
     for _ in 0..capillary.link.LINES { posts.push_linear(std.sync.Channel.unbounded<capillary.link.Post>()) }
@@ -76,13 +161,6 @@ priv fn start() -> u8
     if code == 0 { 0 } else { 1 }
 }
 
-priv fn fresh(slot: u64, folder: str) -> capillary.task.Task needs { std.sys.Clock, std.sys.Random, std.sys.Env } {
-    let t = capillary.task.Task.new(slot, folder)
-    t.id = capillary.store.fresh_id()
-    t.album = capillary.store.album(t.id, folder)
-    t
-}
-
 /// Keeps the ticks coming exactly while some agent works.
 priv fn beat(a: App, starts: std.sync.Channel<bool>, busy: std.sync.Atomic<bool>) {
     let works = false
@@ -93,210 +171,35 @@ priv fn beat(a: App, starts: std.sync.Channel<bool>, busy: std.sync.Atomic<bool>
     } else if !works { busy.store(false, .Relaxed) }
 }
 
-/// What the tasks not on the screen are up to.
-priv fn others(a: App) -> str {
-    let asking: u64 = 0
-    let working: u64 = 0
-    for i in 0..a.tasks.len() {
-        if i == a.at { continue }
-        if a.tasks[i].questions.len() > 0 || a.tasks[i].offer { asking += 1 } else if a.tasks[i].busy() { working += 1 }
-    }
-    if asking > 0 { "$asking waiting for you" } else if working > 0 { "$working more at work" } else { "" }
-}
-
-/// Saves a task if it changed. Not being able to is said once, and does not stop the work.
-priv fn keep(mut a: App, slot: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if !a.unsaved[slot] { return }
-    a.unsaved[slot] = false
-    capillary.store.save(a.tasks[slot]) catch { std.sys.IoError { path, .. } => a.screen.hint = "Could not save to $path" }
-}
-
-/// A place for one more task: a new one, or one whose task is untouched. None when all are in use.
-priv fn room(a: App) -> Option<u64> {
-    for i in 0..a.tasks.len() { if a.tasks[i].talk.entries.len() == 0 && !a.tasks[i].claude.live && !a.tasks[i].codex.live { return .Some(i) } }
-    if a.tasks.len() < SLOTS { return .Some(a.tasks.len()) }
-    // A resting task gives up its place: it is saved, and in the list.
-    for i in 0..a.tasks.len() { if i != a.at && !a.tasks[i].claude.live && !a.tasks[i].codex.live { return .Some(i) } }
-    .None
-}
-
-priv fn put(mut a: App, move t: capillary.task.Task) needs { std.sys.Env, std.sys.Fs } {
-    let slot = t.slot
-    if slot == a.tasks.len() { a.tasks.push(t) } else { a.tasks[slot] = t }
-    show(mut a, slot)
-}
-
-priv fn show(mut a: App, slot: u64) needs { std.sys.Env, std.sys.Fs } {
-    a.at = slot
-    a.trusted = capillary.store.is_trusted(a.tasks[slot].folder)
-    a.screen.reset()
-}
-
-priv fn begin(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let .Some(slot) = room(a) else {
-        a.screen.hint = "All $SLOTS places are in use; stop a task first"
-        return
-    }
-    let folder = a.tasks[a.at].folder.clone()
-    put(mut a, fresh(slot, folder))
-}
-
-priv fn open_list(mut a: App) needs { std.sys.Env, std.sys.Fs } {
-    let rows: Vec<capillary.screen.Row> = []
-    let open: Vec<str> = []
-    for i in 0..a.tasks.len() {
-        let t = a.tasks[i]
-        if t.talk.entries.len() == 0 { continue }
-        open.push(t.id.clone())
-        let mark = if t.questions.len() > 0 || t.offer { "?" } else if t.busy() { "●" } else { "○" }
-        rows.push(.{ source: .Open { slot: i }, title: t.title.clone(), detail: t.folder.clone(), mark })
-    }
-    for c in capillary.store.cards() {
-        if !open.contains(c.id) { rows.push(.{ source: .Saved { id: c.id.clone() }, title: c.title.clone(), detail: c.folder.clone(), mark: " " }) }
-    }
-    a.screen.list = .Some(.{ prompt: "Type to search your tasks", rows })
-}
-
-/// Offers what the active agent can run on. Its program must run to say so, which costs nothing.
-priv fn open_models(mut a: App, mut orders: Vec<capillary.task.Order>) {
-    let side = a.tasks[a.at].side
-    a.tasks[a.at].wake(side, mut orders)
-    let h = a.tasks[a.at].half(a.tasks[a.at].side).models.clone()
-    if h.len() == 0 {
-        a.screen.hint = "Asking ${a.tasks[a.at].side.title()} for its models; press F3 again in a moment"
-        return
-    }
-    let rows: Vec<capillary.screen.Row> = []
-    for m in h { rows.push(.{ source: .Model { id: m.id.clone() }, title: m.title.clone(), detail: m.detail.clone(), mark: " " }) }
-    a.screen.list = .Some(.{ prompt: "Which model? Its next turn uses it", rows })
-}
-
-/// The levels the chosen model knows.
-priv fn open_efforts(mut a: App, model: str) {
-    let rows: Vec<capillary.screen.Row> = []
-    for m in a.tasks[a.at].half(a.tasks[a.at].side).models {
-        if m.id != model { continue }
-        for e in m.efforts { rows.push(.{ source: .Effort { level: e.clone() }, title: e.clone(), detail: "", mark: " " }) }
-    }
-    if rows.len() > 0 { a.screen.list = .Some(.{ prompt: "How hard should it think? Esc leaves this as it is", rows }) }
-}
-
-priv fn open_commands(mut a: App, mut orders: Vec<capillary.task.Order>) {
-    let side = a.tasks[a.at].side
-    a.tasks[a.at].wake(side, mut orders)
-    let rows: Vec<capillary.screen.Row> = []
-    for k in a.tasks[a.at].half(a.tasks[a.at].side).commands {
-        rows.push(.{ source: .Words { text: "${k.name} " }, title: k.name.clone(), detail: k.detail.clone(), mark: " " })
-    }
-    if rows.len() == 0 {
-        a.screen.hint = "Asking ${a.tasks[a.at].side.title()} for its commands; press / again in a moment"
-        return
-    }
-    a.screen.list = .Some(.{ prompt: "Commands and skills of ${a.tasks[a.at].side.title()}", rows })
-}
-
-/// Offers the project's files: what git knows of, without what it ignores.
-priv fn open_files(mut a: App) needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
-    for x in ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"] { std.sys.arg(mut cmd, x) }
-    std.sys.in_dir(mut cmd, a.tasks[a.at].folder)
-    std.sys.timeout(mut cmd, 3_000_000_000)
-    let out = std.sys.Process.run(cmd) catch { _ => {
-        let _ = a.screen.input.insert("@")
-        return
-    } }
-    let rows: Vec<capillary.screen.Row> = []
-    for f in out.stdout.split("\u{0}") {
-        if !f.is_empty() { rows.push(.{ source: .Words { text: "@$f " }, title: f.clone(), detail: "", mark: " " }) }
-    }
-    a.screen.list = .Some(.{ prompt: "Which file?", rows })
-}
-
-/// Goes to the chosen row, bringing the task back from its files if it is not open.
-priv fn choose(mut a: App, source: capillary.screen.Source, mut orders: Vec<capillary.task.Order>) needs { std.sys.Env, std.sys.Fs } {
-    match source {
-        .Model { id } => {
-            a.tasks[a.at].choose(id, "", mut orders)
-            open_efforts(mut a, id)
+/// Keys while a longer text is open.
+priv fn press_in_reader(mut a: App, mut r: capillary.screen.Reader, code: u32, mut orders: Vec<capillary.task.Order>) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+{
+    if code == terminal.KEY_UP { r.scroll(-1) }
+    else if code == terminal.KEY_DOWN { r.scroll(1) }
+    else if code == terminal.KEY_PAGE_UP { r.scroll(-a.screen.page()) }
+    else if code == terminal.KEY_PAGE_DOWN || code == ' ' { r.scroll(a.screen.page()) }
+    else {
+        let .Finish { sure } = r.purpose else { return false }
+        if code == 'a' {
+            close_copy(mut a, true, mut orders)
+            return false
         }
-        .Effort { level } => a.tasks[a.at].choose("", level, mut orders),
-        .Words { text } => { let _ = a.screen.input.insert(text) }
-        .Open { slot } => show(mut a, slot),
-        .Saved { id } => {
-            for c in capillary.store.cards() {
-                if c.id != id { continue }
-                let .Some(slot) = room(a) else {
-                    a.screen.hint = "All $SLOTS places are in use; stop a task first"
-                    return
-                }
-                let t = capillary.store.open(c, slot) catch { _ => {
-                    a.screen.hint = "That task's file cannot be read"
-                    return
-                } }
-                t.album = capillary.store.album(t.id, t.folder)
-                put(mut a, move t)
-                return
-            }
+        if code != 'd' { return false }
+        if sure {
+            close_copy(mut a, false, mut orders)
+            return false
         }
+        r.purpose = .Finish { sure: true }
+        r.foot = "D again  throw these changes away for good     Esc  keep them"
     }
-}
-
-/// Works out what undoing the last turn would change, and asks. `back` is false for doing it again.
-priv fn look_back(mut a: App, back: bool) needs { std.sys.Process, std.sys.Fs } {
-    let t = a.tasks[a.at]
-    if t.busy() {
-        a.screen.hint = "Stop the agent first"
-        return
-    }
-    let which = t.turn_to(back)
-    let .Some(album) = a.tasks[a.at].album.clone() else {
-        a.screen.hint = "Turns cannot be undone in this folder"
-        return
-    }
-    let .Some(at) = which else {
-        a.screen.hint = if back { "Nothing to undo" } else { "Nothing to put back" }
-        return
-    }
-    let shot = a.tasks[a.at].shots[at].clone()
-    let (from, to) = if back { (shot.after.clone(), shot.before.clone()) } else { (shot.before.clone(), shot.after.clone()) }
-    if from.is_empty() || to.is_empty() {
-        a.screen.hint = "One moment: the picture of this turn is still being taken"
-        return
-    }
-    let found = try {
-        let now = capillary.shots.take(album)?
-        let files: Vec<str> = []
-        for c in capillary.shots.compare(album, from, to)? { files.push(c.1.clone()) }
-        let clash: Vec<str> = []
-        for c in capillary.shots.compare(album, from, now)? { if files.contains(c.1) { clash.push(c.1.clone()) } }
-        Option.Some((now, files, clash))
-    } catch { capillary.shots.Trouble.Failed { why } => {
-        a.screen.hint = "Cannot undo: $why"
-        Option<(str, Vec<str>, Vec<str>)>.None
-    } }
-    let .Some((now, files, clash)) = found else { return }
-    if files.len() == 0 {
-        a.tasks[a.at].shots[at].undone = back
-        a.screen.hint = "That turn changed no files"
-        return
-    }
-    let title = a.tasks[a.at].talk.entries[shot.entry].text.clone()
-    a.screen.undo = .Some(.{ back, at, title, now, to, files, clash })
-}
-
-priv fn go_back(mut a: App, u: capillary.screen.Undo) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let .Some(album) = a.tasks[a.at].album else { return }
-    try { capillary.shots.restore(album, u.now, u.to, u.files)? } catch { capillary.shots.Trouble.Failed { why } => {
-        a.tasks[a.at].talk.add(capillary.talk.note("Undoing stopped halfway: $why"))
-        return
-    } }
-    a.tasks[a.at].turned(u.at, u.back, u.files.len())
-    a.unsaved[a.at] = true
-    keep(mut a, a.at)
+    true
 }
 
 /// Keys while the list is open.
-priv fn press_in_list(mut a: App, move l: capillary.screen.List, code: u32, mods: u8, mut orders: Vec<capillary.task.Order>) needs { std.sys.Env, std.sys.Fs } {
+priv fn press_in_list(mut a: App, move l: capillary.screen.List, code: u32, mods: u8, mut orders: Vec<capillary.task.Order>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
     a.screen.list = .None
     let found = l.found()
     if code == terminal.KEY_ESCAPE { return }
@@ -326,21 +229,22 @@ priv fn carry_out(move orders: Vec<capillary.task.Order>, posts: Vec<std.sync.Ch
 
 /// Takes in what a worker reported, or a click.
 priv fn take(mut a: App, w: capillary.link.Word, posts: Vec<std.sync.Channel<capillary.link.Post>>) -> tui.Action
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
 {
     let orders: Vec<capillary.task.Order> = []
     let changed = false
     match w {
         .Said { line, text } => {
-            let side = capillary.task.side_of(line)
+            let slot = line / capillary.task.SEATS
+            let side = a.tasks[slot].side_of(line)
             let events: Vec<capillary.event.Event> = []
             match side {
                 .Claude => capillary.claude.read(text, mut events) catch { _ => {} },
-                .Codex => capillary.codex.read(text, mut events) catch { _ => {} },
+                .Codex => capillary.codex.read(text, a.tasks[slot].session_of(line), mut events) catch { _ => {} },
             }
-            let slot = line / 2
             for e in events {
-                if !a.tasks[slot].hear(side, e, mut orders) { continue }
+                let news = if capillary.task.is_loan(line) { a.tasks[slot].hear_loan(e, mut orders) } else { a.tasks[slot].hear(side, e, mut orders) }
+                if !news { continue }
                 changed = true
                 a.unsaved[slot] = true
                 // Files are written when something is complete, not for every piece of a reply.
@@ -348,15 +252,18 @@ priv fn take(mut a: App, w: capillary.link.Word, posts: Vec<std.sync.Channel<cap
             }
         }
         .Ended { line, run, note } => {
-            a.tasks[line / 2].lost(capillary.task.side_of(line), run, note)
-            a.unsaved[line / 2] = true
-            keep(mut a, line / 2)
+            let slot = line / capillary.task.SEATS
+            if capillary.task.is_loan(line) { a.tasks[slot].lost_loan(run, note, mut orders) }
+            else { a.tasks[slot].lost(if line % capillary.task.SEATS == 0 { .Claude } else { .Codex }, run, note) }
+            a.unsaved[slot] = true
+            keep(mut a, slot)
             changed = true
         }
         .Shot { line, start, name, note } => {
-            a.tasks[line / 2].shot(start, name, note)
-            a.unsaved[line / 2] = true
-            if !start { keep(mut a, line / 2) }
+            let slot = line / capillary.task.SEATS
+            a.tasks[slot].shot(start, name, note)
+            a.unsaved[slot] = true
+            if !start { keep(mut a, slot) }
             changed = name.is_empty()
         }
         .Tick => changed = true,
@@ -365,21 +272,33 @@ priv fn take(mut a: App, w: capillary.link.Word, posts: Vec<std.sync.Channel<cap
             changed = true
         }
     }
+    if a.wanted != .Nothing && a.screen.input.is_empty() && a.screen.list is .None {
+        let h = a.tasks[a.at].half(a.tasks[a.at].side)
+        let here = if a.wanted == .Models { h.models.len() > 0 } else { h.commands.len() > 0 }
+        if here {
+            let models = a.wanted == .Models
+            a.wanted = .Nothing
+            a.screen.hint = ""
+            if models { open_models(mut a, mut orders) } else { open_commands(mut a, mut orders) }
+        }
+    }
     carry_out(move orders, posts)
     if changed { .Redraw } else { .None }
 }
 
-/// The project's changes, for a handoff. Empty outside a git repository.
-priv fn changes(folder: str) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
-    for a in ["--no-optional-locks", "diff", "HEAD", "--no-color", "--no-ext-diff", "--stat", "--patch"] { std.sys.arg(mut cmd, a) }
-    std.sys.in_dir(mut cmd, folder)
-    std.sys.timeout(mut cmd, 3_000_000_000)
-    let out = std.sys.Process.run(cmd) catch { _ => return "" }
-    out.stdout
+/// Words typed while a question waits are the answer to it. Otherwise they go to the agent.
+priv fn speak(mut a: App, text: str, mut orders: Vec<capillary.task.Order>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if a.tasks[a.at].questions.len() == 0 {
+        send(mut a, text, mut orders)
+        return
+    }
+    if a.tasks[a.at].questions[0].ask.queries.len() > 0 { a.tasks[a.at].reply(text, mut orders) } else { a.tasks[a.at].answer(0, .No, text, mut orders) }
+    a.screen.input.clear()
 }
 
-priv fn send(mut a: App, text: str, mut orders: Vec<capillary.task.Order>) needs { std.sys.Process } {
+priv fn send(mut a: App, text: str, mut orders: Vec<capillary.task.Order>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let side = a.tasks[a.at].side
+    prepare(mut a, side)
     let diff = if a.tasks[a.at].behind() { changes(a.tasks[a.at].folder) } else { "" }
     a.tasks[a.at].say(text, diff, mut orders)
     a.unsaved[a.at] = true
@@ -396,8 +315,8 @@ priv fn key(mut a: App, e: terminal.Event, bytes: [u8], posts: Vec<std.sync.Chan
     let action = match e {
         .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { tui.Action.None } else { press(mut a, code, mods, mut orders) },
         .Mouse { kind, .. } => {
-            if kind == terminal.MOUSE_SCROLL_UP { a.screen.scroll(3) }
-            else if kind == terminal.MOUSE_SCROLL_DOWN { a.screen.scroll(-3) }
+            let lines: i64 = if kind == terminal.MOUSE_SCROLL_UP { 3 } else if kind == terminal.MOUSE_SCROLL_DOWN { -3 } else { 0 }
+            if lines != 0 { a.screen.wheel(lines) }
             else { return .None }
             .Redraw
         }
@@ -420,6 +339,7 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
     let was_leaving = a.leaving
     a.leaving = false
     a.screen.hint = ""
+    a.wanted = .Nothing
     if ctrl && code == 'c' {
         if !a.screen.input.is_empty() {
             a.screen.input.clear()
@@ -441,6 +361,13 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
         a.screen.help = false
         return .Redraw
     }
+    if a.screen.reader is .Some(_) {
+        if std.mem.take(mut a.screen.reader) is .Some(found) {
+            let r = found
+            if press_in_reader(mut a, mut r, code, mut orders) { a.screen.reader = .Some(move r) }
+        }
+        return .Redraw
+    }
     if a.screen.undo is .Some(_) {
         if std.mem.take(mut a.screen.undo) is .Some(u) {
             if code == 'y' { go_back(mut a, u) } else if code != 'n' && code != terminal.KEY_ESCAPE { a.screen.undo = .Some(u) }
@@ -452,7 +379,16 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
         return .Redraw
     }
     if a.screen.input.is_empty() && !ctrl {
-        if a.tasks[a.at].questions.len() > 0 {
+        if a.tasks[a.at].questions.len() > 0 && a.tasks[a.at].questions[0].ask.queries.len() > 0 {
+            if code >= '1' && code <= '9' {
+                a.tasks[a.at].pick((code - '1').to_u64(), mut orders)
+                return .Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                a.tasks[a.at].confirm(mut orders)
+                return .Redraw
+            }
+        } else if a.tasks[a.at].questions.len() > 0 {
             let answer: Option<capillary.task.Answer> = match code { 'y' => .Some(.Once), 'a' => .Some(.Always), 'n' => .Some(.No), _ => .None }
             if answer is .Some(x) {
                 a.tasks[a.at].answer(0, x, "", mut orders)
@@ -461,6 +397,8 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
         }
         if a.tasks[a.at].offer && code == terminal.KEY_ENTER {
             let diff = changes(a.tasks[a.at].folder)
+            let next = a.tasks[a.at].side.other()
+            prepare(mut a, next)
             a.tasks[a.at].take_over(diff, mut orders)
             return .Redraw
         }
@@ -468,9 +406,19 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
     if code == terminal.KEY_F1 { a.screen.help = true }
     else if code == terminal.KEY_F1 + 1 { a.screen.theme = (a.screen.theme + 1) % capillary.theme.NAMES.len() }
     else if code == terminal.KEY_F1 + 2 { open_models(mut a, mut orders) }
+    else if code == terminal.KEY_F1 + 3 { open_brief(mut a) }
+    else if code == terminal.KEY_F1 + 4 { open_setup(mut a) }
+    else if ctrl && code == 'd' { open_changes(mut a) }
+    else if ctrl && code == 'k' { open_helpers(mut a) }
+    else if ctrl && code == 'g' { finish(mut a) }
     else if code == '/' && !ctrl && a.screen.input.is_empty() { open_commands(mut a, mut orders) }
     else if code == '@' && !ctrl && at_word_start(a.screen.input) { open_files(mut a) }
-    else if ctrl && code == 't' { a.tasks[a.at].switch(mut orders) }
+    else if ctrl && code == 't' {
+        if a.there.claude && a.there.codex {
+            a.tasks[a.at].switch(mut orders)
+            a.unsaved[a.at] = true
+        } else { a.screen.hint = "${a.tasks[a.at].side.other().title()} is not installed" }
+    }
     else if ctrl && code == 'n' { begin(mut a) }
     else if ctrl && code == 'b' { look_back(mut a, true) }
     else if ctrl && code == 'f' { look_back(mut a, false) }
@@ -491,7 +439,7 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
         match a.screen.input.handle_key(.{ code, mods }) {
             .Submit => {
                 let text = a.screen.input.text().trim()
-                if !text.is_empty() { send(mut a, text, mut orders) }
+                if !text.is_empty() { speak(mut a, text, mut orders) }
             }
             .Cancel => a.tasks[a.at].stop(mut orders),
             _ => {}

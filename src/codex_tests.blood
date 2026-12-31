@@ -3,7 +3,7 @@ namespace capillary.codex
 
 priv fn one(line: str) -> Vec<capillary.event.Event> fails { std.json.Bad } {
     let out: Vec<capillary.event.Event> = []
-    read(line, mut out)?
+    read(line, "th1", mut out)?
     out
 }
 
@@ -37,7 +37,7 @@ test "a command is shown without the shell around it" {
     let out = one(r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"/bin/bash -lc 'ls -la'","cwd":"/w","status":"inProgress"}}}"#)?
     assert out[0] == .Began { act: .{ id: "c1", verb: "Run", target: "ls -la", detail: "/w" } }
     let end = one(r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"ls","cwd":"/w","status":"failed","aggregatedOutput":"no\n","exitCode":2}}}"#)?
-    assert end[0] == .Done { act: "c1", ok: false, output: "no\n" }
+    assert end[1] == .Done { act: "c1", ok: false, output: "no\n" }
 }
 
 test "edits list their files" {
@@ -56,7 +56,7 @@ test "questions are answered under the same number" {
 }
 
 test "a question Capillary does not know is never accepted" {
-    let out = one(r#"{"id":"q9","method":"item/tool/requestUserInput","params":{"itemId":"x"}}"#)?
+    let out = one(r#"{"id":"q9","method":"item/permissions/requestApproval","params":{"itemId":"x"}}"#)?
     let .Asks { ask } = out[0] else { assert false; return }
     assert ask.verb == ""
     assert allow(ask, true).contains("\"id\":\"q9\",\"error\"")
@@ -80,4 +80,35 @@ test "every request is one line of JSON" {
     }
     assert open(3, .{ cwd: "/w", resume: "th1" }).contains("thread/resume")
     assert hello(1).lines().len() == 2
+}
+
+test "choices are read and answered by their question's name" {
+    let out = one(r#"{"id":7,"method":"item/tool/requestUserInput","params":{"itemId":"i","threadId":"th1","turnId":"u","isBlocking":true,"questions":[{"id":"q1","header":"Colour","question":"Which colour?","options":[{"label":"Red","description":"warm"},{"label":"Blue","description":"cold"}]}]}}"#)?
+    let .Asks { ask } = out[0] else { assert false; return }
+    assert ask.queries == [.{ id: "q1", text: "Which colour?", options: [("Red", "warm"), ("Blue", "cold")] }]
+    assert choose(ask, ["Blue"]) == "{\"id\":7,\"result\":{\"answers\":{\"q1\":{\"answers\":[\"Blue\"]}}}}\n"
+}
+
+test "a helper's words and end are not taken for the agent's own" {
+    let begun = one(r#"{"method":"item/completed","params":{"threadId":"th1","turnId":"u","item":{"type":"collabAgentToolCall","id":"h1","tool":"spawnAgent","status":"completed","senderThreadId":"th1","receiverThreadIds":["th2"],"agentsStates":{},"prompt":"look"}}}"#)?
+    assert begun[0] == .Helper { id: "th2", act: "h1" }
+    assert one(r#"{"method":"item/agentMessage/delta","params":{"threadId":"th2","turnId":"v","itemId":"m","delta":"hi"}}"#)? == [.Text { within: "th2", text: "hi" }]
+    assert one(r#"{"method":"turn/completed","params":{"threadId":"th2","turn":{"id":"v","status":"completed"}}}"#)? == [.HelperEnded { id: "th2" }]
+}
+
+test "a call for the other agent is read and answered" {
+    let out = one(r#"{"id":4,"method":"item/tool/call","params":{"threadId":"th1","turnId":"u","callId":"c9","tool":"ask_claude","arguments":{"task":"look"}}}"#)?
+    assert out == [.Called { token: "4", call: "", act: "c9", task: "look" }]
+    assert hand_back("4", true, "ok") == "{\"id\":4,\"result\":{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"ok\"}],\"success\":true}}\n"
+}
+
+test "extra setup goes in when a conversation opens" {
+    let line = open(2, .{ cwd: "/w", words: "be kind", servers: "\"a\":{\"command\":\"x\"}", hands_over: true })
+    let bytes = std.bytes.of_str(line)
+    let p = std.json.Cursor.new(bytes.view_of()).field("params")?
+    assert p.str_or("developerInstructions", "")? == "be kind"
+    assert p.field("config")?.field("mcp_servers")?.field("a")?.str_or("command", "")? == "x"
+    let tools = p.field("dynamicTools")?
+    assert (tools.next_elem()? is .Some(_))
+    assert !open(2, .{ cwd: "/w", resume: "th1", hands_over: true }).contains("dynamicTools")
 }

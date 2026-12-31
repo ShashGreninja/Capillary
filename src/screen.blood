@@ -14,6 +14,7 @@ pub struct Screen {
     help: bool = false
     list: Option<List> = .None
     undo: Option<Undo> = .None
+    reader: Option<Reader> = .None
     /// Things already said, for the Up key.
     past: Vec<str> = []
     past_at: u64 = 0
@@ -26,6 +27,24 @@ pub struct Screen {
 /// What undoing a turn, or doing it again, would change. `clash` lists files changed since by someone else.
 pub struct Undo { back: bool, at: u64, title: str, now: str, to: str, files: Vec<str>, clash: Vec<str> }
 
+/// A longer text over the conversation. `foot` names its keys.
+pub struct Reader { title: str, lines: Vec<capillary.page.Line>, foot: str = "Esc  back", purpose: Purpose = .Look, at: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    Look,
+    /// The changes of a copy, to apply or discard. `sure` is set once discarding was asked for.
+    Finish { sure: bool },
+}
+
+pub fn Reader.scroll(mut r: Reader, lines: i64) {
+    let last = if r.lines.len() > 0 { r.lines.len() - 1 } else { 0 }
+    if lines < 0 { r.at -= std.num.min(r.at, (-lines).to_u64()) } else { r.at = std.num.min(r.at + lines.to_u64(), last) }
+}
+
+/// The width that longer texts are laid out for.
+pub fn Screen.reading_width(s: Screen) -> u64 { std.num.max(s.sheet.width, 24) - 4 }
+
 /// Something to choose from. `prompt` stands where the search is typed.
 pub struct List { prompt: str, rows: Vec<Row>, query: tui.TextInputState = tui.TextInputState.single_line(), at: u64 = 0 }
 
@@ -37,6 +56,10 @@ pub enum Source {
     Effort { level: str },
     /// Words to put into the input.
     Words { text: str },
+    Helper { id: str },
+    /// Where a new task works: in a copy of its own, or in the folder itself.
+    Copy,
+    Here,
 }
 
 pub struct Row { source: Source, title: str, detail: str, mark: str }
@@ -86,6 +109,15 @@ pub fn Screen.fold(mut s: Screen) {
 
 pub fn Screen.scroll(mut s: Screen, lines: i64) {
     if lines > 0 { s.up += lines.to_u64() } else { s.up -= std.num.min(s.up, (-lines).to_u64()) }
+}
+
+/// The wheel moves whatever is in front. `lines` counts upwards.
+pub fn Screen.wheel(mut s: Screen, lines: i64) {
+    if std.mem.take(mut s.reader) is .Some(found) {
+        let r = found
+        r.scroll(-lines)
+        s.reader = .Some(move r)
+    } else { s.scroll(lines) }
 }
 
 pub fn Screen.page(s: Screen) -> i64 { std.num.max(s.height, 3).to_i64() - 2 }
@@ -195,7 +227,8 @@ pub fn draw(mut s: Screen, t: capillary.task.Task, others: str, trusted: bool, n
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
     let input_rows = std.num.clamp(s.input.line_count(), 1, std.num.max(rows / 3, 1))
-    let ask_rows: u64 = if t.questions.len() > 0 { 4 } else if t.offer { 2 } else { 0 }
+    let shown = if t.questions.len() > 0 { preview(t, t.questions[0], std.num.max(cols, 12) - 4, std.num.max(rows / 3, 1)) } else { [] }
+    let ask_rows: u64 = if t.questions.len() > 0 { question_rows(t.questions[0], rows) + shown.len() } else if t.offer { 2 } else { 0 }
     let fixed = input_rows + 2 + 1 + ask_rows
     let height = if rows > fixed + 1 { rows - fixed } else { 1 }
     s.height = height
@@ -203,7 +236,7 @@ pub fn draw(mut s: Screen, t: capillary.task.Task, others: str, trusted: bool, n
     s.lay_out(t.talk, t.folder, width)
     v.col(tui.Box { width: .Fill, height: .Fill, background: c.ground }) { v =>
         transcript(mut s, t, height, c, mut v)
-        if t.questions.len() > 0 { question(t.questions[0], t.questions.len(), t.folder, cols, c, mut v) }
+        if t.questions.len() > 0 { question(t.questions[0], t.questions.len(), t.folder, shown, ask_rows, cols, c, mut v) }
         else if t.offer { offer(t, c, mut v) }
         s.input.sync_scroll(std.num.max(cols, 8).to_u16() - 6, input_rows.to_u16())
         v.box(tui.Box { width: .Fill, height: .Fixed((input_rows + 2).to_u16()), background: c.field, padding: tui.Insets.xy(2, 1) }) { v =>
@@ -214,8 +247,33 @@ pub fn draw(mut s: Screen, t: capillary.task.Task, others: str, trusted: bool, n
     }
     if !trusted { trust(t.folder, c, mut v) }
     else if s.help { help(c, mut v) }
+    else if s.reader is .Some(r) { reader(r, cols, rows, c, mut v) }
     else if s.undo is .Some(u) { undo(u, cols, rows, c, mut v) }
     else if s.list is .Some(l) { list(l, cols, rows, c, mut v) }
+}
+
+priv fn line(l: capillary.page.Line, c: capillary.theme.Theme, back: ui.tokens.PackedColor, mut v: tui.View<capillary.link.Word>) {
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: back }) { v =>
+        for r in l.runs {
+            v.span(r.text, tui.Style { foreground: Theme.ink(c, r.look.ink), background: back, bold: r.look.bold, italic: r.look.italic, underline: r.look.link })
+        }
+    }
+}
+
+priv fn reader(r: Reader, cols: u64, rows: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    let width = std.num.min(std.num.max(cols, 24), WIDEST + 8) - 2
+    let height = std.num.max(rows, 10) - 2
+    let room = height - 6
+    v.overlay("reader", tui.Overlay { background: c.raised, border_color: c.line, border: .Rounded, padding: tui.Insets.xy(2, 0), width: .Fixed(width.to_u16()), height: .Fixed(height.to_u16()) }) { v =>
+        v.text(r.title, foreground: c.text, background: c.raised, bold: true)
+        v.spacer(.Fill, .Fixed(1))
+        v.col(tui.Box { width: .Fill, height: .Fixed(room.to_u16()), background: c.raised, clip: true }) { v =>
+            for i in r.at..std.num.min(r.lines.len(), r.at + room) { line(r.lines[i], c, c.raised, mut v) }
+        }
+        v.spacer(.Fill, .Fixed(1))
+        let below = if r.lines.len() > r.at + room { r.lines.len() - r.at - room } else { 0 }
+        v.text(if below > 0 { "${r.foot}     $below lines below" } else { r.foot.clone() }, foreground: c.quiet, background: c.raised)
+    }
 }
 
 priv fn undo(u: Undo, cols: u64, rows: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
@@ -310,11 +368,7 @@ priv fn transcript(mut s: Screen, t: capillary.task.Task, height: u64, c: capill
             for k in from..n {
                 if left == 0 { return }
                 left -= 1
-                v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: c.ground }) { v =>
-                    for r in s.sheet.lines[i][k].runs {
-                        v.span(r.text, tui.Style { foreground: Theme.ink(c, r.look.ink), background: c.ground, bold: r.look.bold, italic: r.look.italic, underline: r.look.link })
-                    }
-                }
+                line(s.sheet.lines[i][k], c, c.ground, mut v)
                 if is_deed && k == 0 { v.on_click(.Clicked { entry: i }) }
             }
         }
@@ -330,15 +384,71 @@ priv fn welcome(t: capillary.task.Task, height: u64, c: capillary.theme.Theme, m
     v.text("Ctrl+T changes who works. F1 shows all keys.", foreground: c.quiet, background: c.ground)
 }
 
-priv fn question(q: capillary.task.Question, count: u64, folder: str, cols: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
-    v.col(tui.Box { width: .Fill, height: .Fixed(4), background: c.raised, padding: tui.Insets.x(2) }) { v =>
-        let more = if count > 1 { "  (${count - 1} more after this)" } else { "" }
-        v.text("${q.side.title()} asks to ${std.text.ascii_lower_str(capillary.page.clean(q.ask.verb))}:$more", foreground: c.pulse, background: c.raised, bold: true)
+priv fn question_rows(q: capillary.task.Question, rows: u64) -> u64 {
+    if q.ask.queries.len() == 0 { return 3 }
+    std.num.min(q.ask.queries[q.at].options.len() + 2, std.num.max(rows / 2, 4))
+}
+
+/// What the user is asked to allow, as far as it fits in `most` lines.
+priv fn preview(t: capillary.task.Task, q: capillary.task.Question, width: u64, most: u64) -> Vec<capillary.page.Line> {
+    let out: Vec<capillary.page.Line> = []
+    // Codex names only the deed it asks about; what it would change is there.
+    let detail = q.ask.detail.clone()
+    if q.side == .Codex { for e in t.talk.entries { if e.kind == .Deed && e.act.id == q.ask.act && q.ask.verb == "Edit" { detail = e.act.detail.clone() } } }
+    match q.ask.verb {
+        "Plan" => return out,
+        "Edit" => capillary.page.diff(near(t.folder, detail), width, "", mut out),
+        "Write" => capillary.page.text(detail, width, .{ ink: .Added }, "", mut out),
+        "Run" => {
+            if q.ask.target.contains("\n") || q.ask.target.str_width() > width { capillary.page.text(q.ask.target, width, .{ ink: .Code }, "", mut out) }
+            if !detail.is_empty() { capillary.page.text(detail, width, .{ ink: .Quiet }, "", mut out) }
+        }
+        _ => {
+            if q.ask.target.str_width() > width { capillary.page.text(q.ask.target, width, .{}, "", mut out) }
+            if !detail.is_empty() { capillary.page.text(detail, width, .{ ink: .Quiet }, "", mut out) }
+        }
+    }
+    if out.len() > most {
+        let left = out.len() + 1 - most
+        out.truncate(most - 1)
+        out.push(.{ runs: [run("… $left more lines; Ctrl+O shows all above", .Accent, false)] })
+    }
+    out
+}
+
+priv fn question(q: capillary.task.Question, count: u64, folder: str, shown: Vec<capillary.page.Line>, height: u64, cols: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    let room = std.num.max(cols, 12) - 4
+    let more = if count > 1 { "  (${count - 1} more after this)" } else { "" }
+    v.col(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), background: c.raised, padding: tui.Insets.x(2), clip: true }) { v =>
+        if q.ask.queries.len() > 0 {
+            let query = q.ask.queries[q.at]
+            let step = if q.ask.queries.len() > 1 { " (${q.at + 1} of ${q.ask.queries.len()})" } else { "" }
+            v.text(ui.tokens.fit("${q.side.title()} asks$step: ${capillary.page.clean(query.text)}", room, .Right), foreground: c.pulse, background: c.raised, bold: true)
+            for i in 0..std.num.min(query.options.len(), height - 2) {
+                let mark = if !query.many { "" } else if q.picked.contains(i) { "[x] " } else { "[ ] " }
+                let label = ui.tokens.fit("${i + 1}  $mark${capillary.page.clean(query.options[i].0)}", room, .Right)
+                let left = room - std.num.min(room, label.str_width() + 3)
+                v.rich(tui.TextOptions { background: c.raised }) { v =>
+                    v.span(label, tui.Style { foreground: c.text, background: c.raised })
+                    if left > 8 { v.span("   ${ui.tokens.fit(capillary.page.clean(query.options[i].1), left, .Right)}", tui.Style { foreground: c.quiet, background: c.raised }) }
+                }
+            }
+            v.text(if query.many { "Numbers pick, Enter confirms. Or type an answer" } else { "Press a number, or type an answer" }, foreground: c.quiet, background: c.raised)
+            return
+        }
+        let (what, keys) = match q.ask.verb {
+            "Plan" => ("has a plan, shown above. Start?", "Y  yes, ask at each step     A  yes, edits allowed     N  keep planning"),
+            "Hand over" => ("asks to hand this to ${q.side.other().title()}:", "Y  yes     A  always this session     N  no"),
+            "Edit" | "Write" => ("asks to ${std.text.ascii_lower_str(q.ask.verb)}:", "Y  yes     A  all edits this session     N  no"),
+            "Run" => ("asks to run:", "Y  yes     A  this command this session     N  no"),
+            _ => ("asks to use ${capillary.page.clean(q.ask.verb).replace("Use ", "")}:", "Y  yes     A  this tool this session     N  no"),
+        }
+        v.text("${q.side.title()} $what$more", foreground: c.pulse, background: c.raised, bold: true)
         let target = near(folder, capillary.page.clean(q.ask.target.replace("\n", " ⏎ ")))
-        v.text(ui.tokens.fit(if target.is_empty() { "(files listed above)" } else { target }, std.num.max(cols, 12) - 4, .Middle), foreground: c.text, background: c.raised)
-        v.text(ui.tokens.fit(capillary.page.clean(q.ask.detail.split("\n")[0]), std.num.max(cols, 12) - 4, .Right), foreground: c.quiet, background: c.raised)
-        let always = match q.ask.verb { "Edit" | "Write" => "all edits this session", "Run" => "this command this session", _ => "this tool this session" }
-        v.text("Y  yes     A  $always     N  no", foreground: c.text, background: c.raised)
+        let blank = if q.ask.verb == "Plan" { "" } else { "(see above)" }
+        v.text(ui.tokens.fit(if target.is_empty() { blank } else { target }, room, .Middle), foreground: c.text, background: c.raised)
+        for l in shown { line(l, c, c.raised, mut v) }
+        v.text(ui.tokens.fit("$keys     or type why not", room, .Right), foreground: c.text, background: c.raised)
     }
 }
 
@@ -355,6 +465,7 @@ priv fn status(s: Screen, t: capillary.task.Task, others: str, now: u64, cols: u
     let left = " ${t.side.title()}"
     if !h.model.is_empty() { left.push(" · ${capillary.page.clean(h.model)}") }
     left.push(" · ${t.mode.title()}")
+    if t.tree is .Some(_) { left.push(" · in a copy") }
     if !others.is_empty() { left.push(" · $others") }
     let right = if !s.hint.is_empty() { s.hint.clone() } else if s.up > 0 { "${s.up} lines below · End" } else { usage(h.allowances) }
     let room = if cols > left.str_width() + 8 { cols - left.str_width() - 8 } else { 0 }
@@ -376,7 +487,7 @@ priv fn usage(allowances: Vec<capillary.event.Allowance>) -> str {
     s
 }
 
-pub const KEYS: [(str, str); 18] = [
+pub const KEYS: [(str, str); 23] = [
     ("Enter", "Send. While an agent works, add to what it is doing"),
     ("Shift+Enter, Ctrl+J", "New line"),
     ("Esc", "Stop the agent"),
@@ -385,9 +496,14 @@ pub const KEYS: [(str, str); 18] = [
     ("Ctrl+P", "All tasks, open and saved"),
     ("Ctrl+Left, Ctrl+Right", "Go to the next open task"),
     ("F3", "Choose the model and how hard it thinks"),
+    ("F4", "What the other agent will be told"),
+    ("F5", "Plans, modes, skills, servers and instructions"),
+    ("Ctrl+D", "All changes in the project"),
+    ("Ctrl+K", "Helpers at work, to stop one"),
+    ("Ctrl+G", "Finish a copy: apply its changes or discard them"),
     ("/ and @", "Commands and skills; files of the project"),
-    ("Shift+Tab", "Read only, Ask, Auto-edit"),
-    ("Y, A, N", "Answer a question: yes, always, no"),
+    ("Shift+Tab", "Read only, Ask, Auto-edit, Plan"),
+    ("Y, A, N", "Answer: yes, always, no. Or type why not"),
     ("Ctrl+B, Ctrl+F", "Undo the last turn's changes, or put them back"),
     ("Ctrl+O", "Open or close everything the agents did; click for one"),
     ("PgUp, PgDn, wheel", "Look back"),

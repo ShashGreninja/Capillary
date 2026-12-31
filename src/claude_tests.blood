@@ -82,3 +82,44 @@ test "what is said stays one line" {
     let _ = std.json.Doc.parse(hello("h1").trim())?
     let _ = std.json.Doc.parse(set_model("m1", "opus").trim())?
 }
+
+priv fn read_one(line: str) -> Vec<capillary.event.Event> fails { std.json.Bad } {
+    let out: Vec<capillary.event.Event> = []
+    read(line, mut out)?
+    out
+}
+
+test "Capillary's own tool is described, allowed and called" {
+    let listed = read_one(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"mcp_message","server_name":"capillary","message":{"jsonrpc":"2.0","id":1,"method":"tools/list"}}}"#)?
+    let .Owed { line } = listed[0] else { assert false; return }
+    let bytes = std.bytes.of_str(line)
+    let reply = std.json.Cursor.new(bytes.view_of()).field("response")?.field("response")?.field("mcp_response")?
+    assert reply.u64_or("id", 0)? == 1
+    let tools = reply.field("result")?.field("tools")?
+    let .Some(tool) = tools.next_elem()? else { assert false; return }
+    assert tool.str_or("name", "")? == "ask_codex"
+
+    let allowed = read_one(r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"mcp__capillary__ask_codex","input":{"task":"look"},"tool_use_id":"t1"}}"#)?
+    let .Owed { line: yes } = allowed[0] else { assert false; return }
+    assert yes.contains("\"allow\"")
+
+    let called = read_one(r#"{"type":"control_request","request_id":"r3","request":{"subtype":"mcp_message","server_name":"capillary","message":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ask_codex","arguments":{"task":"look"},"_meta":{"claudecode/toolUseId":"t1"}}}}}"#)?
+    assert called == [.Called { token: "r3", call: "2", act: "t1", task: "look" }]
+    assert hand_back("r3", "2", false, "no").contains("\"isError\":true")
+}
+
+test "a request Capillary does not know is turned down, not left waiting" {
+    let out = read_one(r#"{"type":"control_request","request_id":"r9","request":{"subtype":"elicitation"}}"#)?
+    let .Owed { line } = out[0] else { assert false; return }
+    assert line.contains("\"error\"")
+}
+
+test "choices come back with the question they answer" {
+    let out = read_one(r#"{"type":"control_request","request_id":"r4","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"t2","input":{"questions":[{"question":"Which \"colour\"?","header":"C","options":[{"label":"Red","description":"r"},{"label":"Blue","description":"b"}],"multiSelect":true}]}}}"#)?
+    let .Asks { ask } = out[0] else { assert false; return }
+    assert ask.queries[0].many
+    let bytes = std.bytes.of_str(choose(ask, ["Red, Blue"]))
+    let input = std.json.Cursor.new(bytes.view_of()).field("response")?.field("response")?.field("updatedInput")?
+    assert input.field("answers")?.str_or("Which \"colour\"?", "")? == "Red, Blue"
+    assert input.field("questions")?.kind()? == .Array
+}

@@ -3,21 +3,31 @@
 namespace capillary.task
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum Mode { ReadOnly, Ask, AutoEdit }
+pub enum Mode {
+    ReadOnly,
+    Ask,
+    AutoEdit,
+    /// Looks around and proposes; changes nothing until the user agrees to the plan.
+    Plan,
+}
 
-pub fn Mode.title(m: Mode) -> str { match m { .ReadOnly => "Read only", .Ask => "Ask", .AutoEdit => "Auto-edit" } }
+pub fn Mode.title(m: Mode) -> str { match m { .ReadOnly => "Read only", .Ask => "Ask", .AutoEdit => "Auto-edit", .Plan => "Plan" } }
 
-pub fn Mode.next(m: Mode) -> Mode { match m { .ReadOnly => .Ask, .Ask => .AutoEdit, .AutoEdit => .ReadOnly } }
+pub fn Mode.next(m: Mode) -> Mode { match m { .ReadOnly => .Ask, .Ask => .AutoEdit, .AutoEdit => .Plan, .Plan => .ReadOnly } }
 
 /// Claude's and Codex's own settings that come nearest to a mode. They are close, not the same:
 /// Claude also follows the user's own rules, and Codex shuts commands in a sandbox.
-priv fn Mode.claude(m: Mode) -> str { match m { .ReadOnly | .Ask => "manual", .AutoEdit => "acceptEdits" } }
+pub fn Mode.claude(m: Mode) -> str { match m { .ReadOnly | .Ask => "manual", .AutoEdit => "acceptEdits", .Plan => "plan" } }
 
-priv fn Mode.codex(m: Mode) -> (str, str) {
+pub fn Mode.codex(m: Mode) -> (str, str) {
     match m {
         .ReadOnly => ("read-only", "never"),
-        .Ask => ("read-only", "on-request"),
+        // "untrusted" asks before everything but known harmless commands. With "on-request" the model
+        // decides whether to ask, and may give up instead. The sandbox is open for this folder, or what
+        // the user has just allowed would fail and be asked about again.
+        .Ask => ("workspace-write", "untrusted"),
         .AutoEdit => ("workspace-write", "on-request"),
+        .Plan => ("read-only", "never"),
     }
 }
 
@@ -50,13 +60,43 @@ pub struct Half {
     run: u64 = 0
     models: Vec<capillary.event.Model> = []
     commands: Vec<capillary.event.Command> = []
+    /// What the other program is set up with and this one is not.
+    extra: capillary.setup.Extra = capillary.setup.Extra {}
+    /// Whether Codex was ever told to plan. It has to be told when that is over.
+    planned: bool = false
 }
 
 /// The project before and after one turn. `entry` is what the user said to begin it.
 @derive(Eq, Show, std.Json)
 pub struct Shot { entry: u64, before: str = "", after: str = "", undone: bool = false }
 
-pub struct Question { side: capillary.event.Side, ask: capillary.event.Ask }
+/// `helper` tells whether the borrowed agent asks. `at`, `picked` and `answers` follow the user
+/// through a question that has choices.
+pub struct Question {
+    side: capillary.event.Side
+    ask: capillary.event.Ask
+    helper: bool = false
+    at: u64 = 0
+    picked: Vec<u64> = []
+    answers: Vec<str> = []
+}
+
+/// A helper that an agent started by itself, inside its own program.
+pub struct Sub { side: capillary.event.Side, id: str, act: str, turn: str = "", going: bool = true }
+
+/// The other agent, borrowed for one subtask. It runs in a program of its own, so that the
+/// conversation the user has with it stays apart.
+pub struct Loan {
+    going: bool = false
+    side: capillary.event.Side = .Codex
+    token: str = ""
+    call: str = ""
+    act: str = ""
+    task: str = ""
+    session: str = ""
+    turn: str = ""
+    run: u64 = 0
+}
 
 pub struct Task {
     /// The task's place in the list, from which its programs' lines follow.
@@ -80,13 +120,36 @@ pub struct Task {
     shots: Vec<Shot> = []
     /// What the agent must know before the next words, because it cannot have noticed.
     aside: str = ""
+    /// Whether both programs are there, so that one can ask the other.
+    both: bool = false
+    subs: Vec<Sub> = []
+    loan: Loan = Loan {}
+    /// The copy of the project this task works in, if it is not the project itself.
+    tree: Option<capillary.tree.Tree> = .None
+    /// All that is set up for either agent, for the user to look at.
+    items: Vec<capillary.setup.Item> = []
 }
 
 pub fn Task.new(slot: u64, folder: str) -> Task { .{ slot, folder: folder.clone(), talk: capillary.talk.Talk.new() } }
 
-pub fn line_of(slot: u64, side: capillary.event.Side) -> u64 { slot * 2 + (if side == .Claude { 0u64 } else { 1 }) }
+/// Each task has three lines: one for each agent, and one for an agent the other has borrowed.
+pub const SEATS: u64 = 3
 
-pub fn side_of(line: u64) -> capillary.event.Side { if line % 2 == 0 { .Claude } else { .Codex } }
+pub fn line_of(slot: u64, side: capillary.event.Side) -> u64 { slot * SEATS + (if side == .Claude { 0u64 } else { 1 }) }
+
+pub fn loan_line(slot: u64) -> u64 { slot * SEATS + 2 }
+
+pub fn is_loan(line: u64) -> bool { line % SEATS == 2 }
+
+/// Whose words come in on `line`.
+pub fn Task.side_of(t: Task, line: u64) -> capillary.event.Side {
+    match line % SEATS { 0 => .Claude, 1 => .Codex, _ => t.loan.side }
+}
+
+/// The conversation that is the agent's own on `line`, not one of its helpers'.
+pub fn Task.session_of(t: Task, line: u64) -> str {
+    match line % SEATS { 0 => t.claude.session.clone(), 1 => t.codex.session.clone(), _ => t.loan.session.clone() }
+}
 
 pub fn Task.half(t: Task, side: capillary.event.Side) -> view Half from { t } {
     if side == .Claude { t.claude } else { t.codex }
@@ -104,14 +167,18 @@ pub fn Task.behind(t: Task) -> bool {
     false
 }
 
+/// What the active agent will be told about the work it has missed.
+pub fn Task.brief(t: Task, changes: str) -> str {
+    let told = t.half(t.side).told
+    capillary.handoff.write(t.talk.entries.view_of()[told..t.talk.entries.len()], t.side.other(), changes, capillary.handoff.BUDGET)
+}
+
 /// Says `text` to the active agent, starting it if needed. `changes` is the project's diff, which
 /// only matters when `behind`.
 pub fn Task.say(mut t: Task, text: str, changes: str, mut orders: Vec<Order>) {
     let side = t.side
     let whole = if t.behind() {
-        let told = t.half(side).told
-        let brief = capillary.handoff.write(t.talk.entries.view_of()[told..t.talk.entries.len()], side.other(), changes, capillary.handoff.BUDGET)
-        "$brief$text"
+        "${t.brief(changes)}$text"
     } else { text.clone() }
     if !t.aside.is_empty() {
         whole = "${t.aside}\n\n$whole"
@@ -146,27 +213,56 @@ priv fn first_line(text: str) -> str {
 pub fn Task.wake(mut t: Task, side: capillary.event.Side, mut orders: Vec<Order>) {
     if t.half(side).live { return }
     let line = line_of(t.slot, side)
+    let resume = t.half(side).session.clone()
+    let run = t.half(side).run + 1
+    orders.push(.Start { line, job: t.job(side, run, resume, t.both) })
+    match side {
+        .Claude => {
+            t.claude.run = run
+            t.claude.live = true
+        }
+        .Codex => {
+            t.codex.run = run
+            t.codex.live = true
+            t.codex.ready = false
+        }
+    }
+}
+
+/// How to start `side`'s program. A borrowed agent gets no way to borrow in turn.
+priv fn Task.job(t: Task, side: capillary.event.Side, run: u64, resume: str, hands_over: bool) -> capillary.link.Job {
+    let h = t.half(side)
     match side {
         .Claude => {
             let args = capillary.claude.arguments(.{
-                mode: t.mode.claude(), model: t.claude.model.clone(), effort: t.claude.effort.clone(), resume: t.claude.session.clone(),
+                mode: t.mode.claude(), model: h.model.clone(), effort: h.effort.clone(), resume: resume.clone(), skills: h.extra.skills.clone(),
             })
-            t.claude.run += 1
-            orders.push(.Start { line, job: .{ run: t.claude.run, program: "claude", args, cwd: t.folder.clone(), first: capillary.claude.hello("hello") } })
-            t.claude.live = true
+            let first = capillary.claude.hello("hello", h.extra.words, hands_over)
+            if !h.extra.servers.is_empty() { first.push(capillary.claude.servers("servers", h.extra.servers, hands_over)) }
+            .{ run, program: "claude", args, cwd: t.folder.clone(), first }
         }
         .Codex => {
             let (sandbox, approval) = t.mode.codex()
             let first = capillary.codex.hello(1)
-            first.push(capillary.codex.open(2, .{ cwd: t.folder.clone(), sandbox, approval, model: t.codex.model.clone(), resume: t.codex.session.clone() }))
+            if !h.extra.skills.is_empty() { first.push(capillary.codex.more_skills(6, h.extra.skills)) }
+            first.push(capillary.codex.open(2, .{
+                cwd: t.folder.clone(), sandbox, approval, model: h.model.clone(), resume: resume.clone(),
+                words: h.extra.words.clone(), servers: h.extra.servers.clone(), hands_over,
+            }))
             first.push(capillary.codex.usage(3))
             first.push(capillary.codex.models(4))
             first.push(capillary.codex.skills(5, t.folder))
-            t.codex.run += 1
-            orders.push(.Start { line, job: .{ run: t.codex.run, program: "codex", args: ["app-server"], cwd: t.folder.clone(), first } })
-            t.codex.live = true
-            t.codex.ready = false
+            .{ run, program: "codex", args: ["app-server"], cwd: t.folder.clone(), first }
         }
+    }
+}
+
+/// What a Codex turn runs on.
+priv fn Task.codex_choice(t: Task) -> capillary.codex.Choice {
+    let (sandbox, approval) = t.mode.codex()
+    .{
+        model: t.codex.model.clone(), effort: t.codex.effort.clone(), sandbox, approval,
+        planning: if t.mode == .Plan || t.codex.planned { .Some(t.mode == .Plan) } else { .None },
     }
 }
 
@@ -184,8 +280,8 @@ priv fn Task.tell_codex(mut t: Task, text: str, mut orders: Vec<Order>) {
         orders.push(.Say { line, text: capillary.codex.steer(id, t.codex.session, t.codex.turn, text) })
         return
     }
-    let (sandbox, approval) = t.mode.codex()
-    orders.push(.Say { line, text: capillary.codex.say(id, t.codex.session, text, .{ model: t.codex.model.clone(), effort: t.codex.effort.clone(), sandbox, approval }) })
+    orders.push(.Say { line, text: capillary.codex.say(id, t.codex.session, text, t.codex_choice()) })
+    t.codex.planned = t.mode == .Plan
     t.codex.busy = true
 }
 
@@ -223,20 +319,191 @@ pub fn Task.hear(mut t: Task, side: capillary.event.Side, e: capillary.event.Eve
             }
         },
         .Usage { allowances } => match side { .Claude => t.claude.allowances = allowances.clone(), .Codex => t.codex.allowances = allowances.clone() },
-        .Asks { ask } => t.consider(side, ask, mut orders),
-        .Unasked { token } => t.questions.retain { q => q.side != side || q.ask.token != token },
+        .Asks { ask } => t.consider(side, ask, false, mut orders),
+        .Unasked { token } => t.questions.retain { q => q.side != side || q.helper || q.ask.token != token },
+        .Owed { line } => {
+            orders.push(.Say { line: line_of(t.slot, side), text: line.clone() })
+            return false
+        }
+        .Helper { id, act } => {
+            for s in t.subs { if s.id == id { return false } }
+            t.subs.push(.{ side, id: id.clone(), act: act.clone() })
+        }
+        .HelperTurn { id, turn } => {
+            for i in 0..t.subs.len() {
+                if t.subs[i].id != id { continue }
+                t.subs[i].turn = turn.clone()
+                t.subs[i].going = true
+            }
+        }
+        .HelperEnded { id } => { for i in 0..t.subs.len() { if t.subs[i].id == id { t.subs[i].going = false } } }
+        .Called { token, call, act, task } => {
+            if t.loan.going || !t.both {
+                orders.push(.Say { line: line_of(t.slot, side), text: back(side, token, call, false, "${side.other().title()} is not free now.") })
+                return false
+            }
+            t.consider(side, .{ token: token.clone(), act: act.clone(), verb: HAND_OVER, target: task.clone(), input: call.clone() }, false, mut orders)
+        }
         .TurnEnded { end, note } => t.turn_over(side, end, note, mut orders),
         .Trouble { note } => t.talk.add(capillary.talk.note(note)),
         .Answered { request, ok, body } => return t.answered(side, request, ok, body, mut orders),
         .Thinking => return false,
         _ => {
-            if !t.talk.hear(side, e) { return false }
+            if !t.talk.hear(side, t.under_deed(e)) { return false }
             // An agent knows what it did itself.
             let entries = t.talk.entries.len()
             if side == t.side { match side { .Claude => t.claude.told = entries, .Codex => t.codex.told = entries } }
         }
     }
     true
+}
+
+priv const HAND_OVER: str = "Hand over"
+
+priv fn back(side: capillary.event.Side, token: str, call: str, ok: bool, text: str) -> str {
+    match side { .Claude => capillary.claude.hand_back(token, call, ok, text), .Codex => capillary.codex.hand_back(token, ok, text) }
+}
+
+/// Codex's helpers name themselves; the reader wants what they do under the deed that began them.
+priv fn Task.under_deed(t: Task, e: capillary.event.Event) -> capillary.event.Event {
+    match e {
+        .Text { within, text } => .Text { within: t.deed_of(within), text: text.clone() },
+        .TextEnd { within } => .TextEnd { within: t.deed_of(within) },
+        .Began { act } => {
+            let moved = act.clone()
+            moved.within = t.deed_of(act.within)
+            .Began { act: moved }
+        }
+        _ => e.clone(),
+    }
+}
+
+priv fn Task.deed_of(t: Task, within: str) -> str {
+    if within.is_empty() { return "" }
+    for s in t.subs { if s.id == within && !s.act.is_empty() { return s.act.clone() } }
+    within.clone()
+}
+
+/// Lends the other agent out for the subtask in `q`.
+priv fn Task.lend(mut t: Task, q: Question, mut orders: Vec<Order>) {
+    let side = q.side.other()
+    let run = t.loan.run + 1
+    t.loan = .{ going: true, side, token: q.ask.token.clone(), call: q.ask.input.clone(), act: q.ask.act.clone(), task: q.ask.target.clone(), run }
+    let line = loan_line(t.slot)
+    orders.push(.Start { line, job: t.job(side, run, "", false) })
+    // Codex can only be told once its conversation is open.
+    if side == .Claude { orders.push(.Say { line, text: capillary.claude.say(errand(q.ask.target)) }) }
+}
+
+priv fn errand(task: str) -> str {
+    "You are helping another coding agent, which waits for your answer and has the same folder open. Do only the subtask below. Your last message goes back to it, so put everything it needs there and keep it short.\n\n$task"
+}
+
+/// Takes in what the borrowed agent reported. It all belongs under the deed that borrowed it.
+pub fn Task.hear_loan(mut t: Task, e: capillary.event.Event, mut orders: Vec<Order>) -> bool {
+    if !t.loan.going { return false }
+    let line = loan_line(t.slot)
+    let side = t.loan.side
+    match e {
+        .Ready { session, .. } => {
+            let begun = !t.loan.session.is_empty()
+            t.loan.session = session.clone()
+            if side == .Codex && !begun { orders.push(.Say { line, text: capillary.codex.say(10, session, errand(t.loan.task), t.codex_choice()) }) }
+            return false
+        }
+        .TurnStarted { id } => {
+            t.loan.turn = id.clone()
+            return false
+        }
+        .Usage { allowances } => match side { .Claude => t.claude.allowances = allowances.clone(), .Codex => t.codex.allowances = allowances.clone() },
+        .Asks { ask } => t.consider(side, ask, true, mut orders),
+        .Unasked { token } => t.questions.retain { q => !q.helper || q.ask.token != token },
+        .Owed { line: owed } => {
+            orders.push(.Say { line, text: owed.clone() })
+            return false
+        }
+        .Called { token, call, .. } => {
+            orders.push(.Say { line, text: back(side, token, call, false, "You cannot hand this on.") })
+            return false
+        }
+        .Text { text, .. } => { let _ = t.talk.hear(side, .Text { within: t.loan.act.clone(), text: text.clone() }) }
+        .TextEnd { .. } => { let _ = t.talk.hear(side, .TextEnd { within: t.loan.act.clone() }) }
+        .Began { act } => {
+            let moved = act.clone()
+            moved.within = t.loan.act.clone()
+            let _ = t.talk.hear(side, .Began { act: moved })
+        }
+        .Output { .. } | .Done { .. } => { let _ = t.talk.hear(side, e) }
+        .TurnEnded { end, note } => match end {
+            .Finished => t.settle_loan(true, t.last_words(), mut orders),
+            .Stopped => t.settle_loan(false, "The user stopped ${side.title()}.", mut orders),
+            .Failed => t.settle_loan(false, "${side.title()} failed: $note", mut orders),
+            .LimitReached => t.settle_loan(false, "${side.title()}'s plan limit is reached. $note", mut orders),
+        },
+        .Answered { ok, body, request } => {
+            if ok || request == "3" || request == "4" || request == "5" || request == "6" { return false }
+            t.settle_loan(false, "${side.title()} could not start: $body", mut orders)
+        }
+        _ => return false,
+    }
+    // The agent that waits will be told, so none of this is news to it later.
+    let entries = t.talk.entries.len()
+    if side != .Claude { t.claude.told = entries } else { t.codex.told = entries }
+    true
+}
+
+priv fn Task.last_words(t: Task) -> str {
+    let i = t.talk.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = t.talk.entries[i]
+        if e.kind == .Reply && e.within == t.loan.act && !e.text.trim().is_empty() { return e.text.trim().clone() }
+    }
+    "(It finished without saying anything.)"
+}
+
+/// Gives the borrowed agent's answer to the one that waits, and lets its program go.
+priv fn Task.settle_loan(mut t: Task, ok: bool, text: str, mut orders: Vec<Order>) {
+    if !t.loan.going { return }
+    t.loan.going = false
+    t.questions.retain { q => !q.helper }
+    t.talk.settle(t.loan.side)
+    let waits = t.loan.side.other()
+    orders.push(.Say { line: line_of(t.slot, waits), text: back(waits, t.loan.token, t.loan.call, ok, text) })
+    orders.push(.Hang { line: loan_line(t.slot) })
+}
+
+/// The borrowed agent's program is gone.
+pub fn Task.lost_loan(mut t: Task, run: u64, note: str, mut orders: Vec<Order>) {
+    if run == t.loan.run { t.settle_loan(false, "It stopped unexpectedly. $note", mut orders) }
+}
+
+/// The helpers at work, by the name `stop_helper` takes and what they do.
+pub fn Task.helpers(t: Task) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if t.loan.going { out.push(("", "${t.loan.side.title()}: ${first_line(t.loan.task)}")) }
+    for s in t.subs {
+        if !s.going { continue }
+        let what = s.id.clone()
+        for e in t.talk.entries { if e.kind == .Deed && e.act.id == s.act { what = "${e.act.verb}: ${first_line(e.act.target)}" } }
+        out.push((s.id.clone(), what))
+    }
+    out
+}
+
+pub fn Task.stop_helper(mut t: Task, id: str, mut orders: Vec<Order>) {
+    if id.is_empty() {
+        t.settle_loan(false, "The user stopped it.", mut orders)
+        return
+    }
+    for s in t.subs {
+        if s.id != id || !s.going { continue }
+        let line = line_of(t.slot, s.side)
+        match s.side {
+            .Claude => orders.push(.Say { line, text: capillary.claude.stop_helper("stop_helper", id) }),
+            .Codex => if !s.turn.is_empty() { orders.push(.Say { line, text: capillary.codex.stop(7, id, s.turn) }) },
+        }
+    }
 }
 
 priv fn Task.answered(mut t: Task, side: capillary.event.Side, request: str, ok: bool, body: str, mut orders: Vec<Order>) -> bool {
@@ -261,7 +528,11 @@ priv fn Task.answered(mut t: Task, side: capillary.event.Side, request: str, ok:
         if !t.codex.busy { t.flush_codex(mut orders) }
         return true
     }
-    if request == "3" || request == "4" || request == "5" { return false }
+    if request == "3" || request == "4" || request == "5" || request == "7" { return false }
+    if request == "6" {
+        t.talk.add(capillary.talk.note("Codex could not take Claude's skills: $body"))
+        return true
+    }
     if request == "2" { t.codex.waiting = [] }
     t.codex.busy = false
     t.talk.add(capillary.talk.note("Codex: $body"))
@@ -269,8 +540,10 @@ priv fn Task.answered(mut t: Task, side: capillary.event.Side, request: str, ok:
 }
 
 priv fn Task.turn_over(mut t: Task, side: capillary.event.Side, end: capillary.event.End, note: str, mut orders: Vec<Order>) {
+    if t.loan.going && t.loan.side != side { t.settle_loan(false, "Nobody waits for this any more.", mut orders) }
+    for i in 0..t.subs.len() { if t.subs[i].side == side { t.subs[i].going = false } }
     t.talk.settle(side)
-    t.questions.retain { q => q.side != side }
+    t.questions.retain { q => q.side != side || q.helper }
     match side {
         .Claude => t.claude.busy = false,
         .Codex => {
@@ -326,7 +599,8 @@ pub fn Task.turned(mut t: Task, at: u64, undo: bool, files: u64) {
 pub fn Task.lost(mut t: Task, side: capillary.event.Side, run: u64, note: str) {
     if run != t.half(side).run { return }
     t.talk.settle(side)
-    t.questions.retain { q => q.side != side }
+    t.questions.retain { q => q.side != side || q.helper }
+    t.subs.retain { s => s.side != side }
     match side {
         .Claude => {
             t.claude.live = false
@@ -361,6 +635,7 @@ pub fn Task.take_over(mut t: Task, changes: str, mut orders: Vec<Order>) {
 }
 
 pub fn Task.stop(mut t: Task, mut orders: Vec<Order>) {
+    t.settle_loan(false, "The user stopped it.", mut orders)
     let line = line_of(t.slot, t.side)
     match t.side {
         .Claude => if t.claude.busy { orders.push(.Say { line, text: capillary.claude.stop("stop") }) },
@@ -407,20 +682,39 @@ pub fn Task.rest(mut t: Task, side: capillary.event.Side, mut orders: Vec<Order>
     t.lost(side, t.half(side).run, "")
 }
 
+/// Goes on in another folder. Both programs tie what they remember to the folder, so they begin
+/// anew there and are told what has happened with the next words.
+pub fn Task.move_to(mut t: Task, folder: str, mut orders: Vec<Order>) {
+    for side in [capillary.event.Side.Claude, .Codex] { t.rest(side, mut orders) }
+    t.folder = folder.clone()
+    t.tree = .None
+    t.claude.session = ""
+    t.claude.told = 0
+    t.codex.session = ""
+    t.codex.told = 0
+    t.shots = []
+    t.aside = ""
+}
+
 @derive(Copy, Eq, Show)
 pub enum Answer { Once, Always, No }
 
 /// Answers a question right away when the mode or an earlier answer settles it. Otherwise it waits for the user.
-priv fn Task.consider(mut t: Task, side: capillary.event.Side, ask: capillary.event.Ask, mut orders: Vec<Order>) {
-    t.questions.push(.{ side, ask: ask.clone() })
+priv fn Task.consider(mut t: Task, side: capillary.event.Side, ask: capillary.event.Ask, helper: bool, mut orders: Vec<Order>) {
+    t.questions.push(.{ side, ask: ask.clone(), helper })
+    let at = t.questions.len() - 1
     let changes = ask.verb == "Run" || ask.verb == "Edit" || ask.verb == "Write"
+    if ask.queries.len() > 0 { return }
     if ask.verb.is_empty() {
         t.talk.add(capillary.talk.note("${side.title()} asked for something Capillary cannot do yet (${ask.target})."))
-        t.answer(t.questions.len() - 1, .No, "", mut orders)
+        t.answer(at, .No, "", mut orders)
+    } else if ask.verb == "Plan" {
+        // The plan is for reading, so it goes where the replies are.
+        t.talk.add(.{ kind: .Reply, side, text: ask.detail.clone() })
     } else if t.mode == .ReadOnly && changes {
-        t.answer(t.questions.len() - 1, .No, "The user has chosen read-only mode.", mut orders)
+        t.answer(at, .No, "The user has chosen read-only mode.", mut orders)
     } else if t.trusted.contains(trust(ask)) {
-        t.answer(t.questions.len() - 1, .Once, "", mut orders)
+        t.answer(at, .Once, "", mut orders)
     }
 }
 
@@ -429,15 +723,70 @@ pub fn trust(ask: capillary.event.Ask) -> str {
     match ask.verb { "Edit" | "Write" => "edits", "Run" => "run ${ask.target}", _ => "use ${ask.verb}" }
 }
 
+priv fn Task.line_for(t: Task, q: Question) -> u64 { if q.helper { loan_line(t.slot) } else { line_of(t.slot, q.side) } }
+
+/// Answers question `at`. `reason` tells the agent why not, or what to do instead.
 pub fn Task.answer(mut t: Task, at: u64, a: Answer, reason: str, mut orders: Vec<Order>) {
     if at >= t.questions.len() { return }
     let q = t.questions.remove(at) catch { _ => return }
+    if a == .Always && !t.trusted.contains(trust(q.ask)) { t.trusted.push(trust(q.ask)) }
+    let line = t.line_for(q)
+    if q.ask.verb == HAND_OVER {
+        if a != .No { t.lend(q, mut orders) }
+        else {
+            let why = if reason.is_empty() { "The user does not want this handed over." } else { reason.clone() }
+            orders.push(.Say { line, text: back(q.side, q.ask.token, q.ask.input, false, why) })
+        }
+        return
+    }
     let text = match (q.side, a) {
         (.Claude, .No) => capillary.claude.refuse(q.ask, reason),
         (.Claude, _) => capillary.claude.allow(q.ask),
         (.Codex, .No) => capillary.codex.refuse(q.ask),
         (.Codex, _) => capillary.codex.allow(q.ask, a == .Always),
     }
-    orders.push(.Say { line: line_of(t.slot, q.side), text })
-    if a == .Always && !t.trusted.contains(trust(q.ask)) { t.trusted.push(trust(q.ask)) }
+    orders.push(.Say { line, text })
+    // The plan is agreed: from here on each step is asked about, as usual.
+    if q.ask.verb == "Plan" && a != .No { t.set_mode(if a == .Always { .AutoEdit } else { .Ask }, mut orders) }
+    // Codex's refusals carry no reason, so it is said to the running turn.
+    if q.side == .Codex && !q.helper && a == .No && !reason.is_empty() && !q.ask.verb.is_empty() && t.mode != .ReadOnly { t.tell_codex(reason, mut orders) }
+}
+
+/// Picks choice `n` of the question in front, or takes it back where several can be picked.
+pub fn Task.pick(mut t: Task, n: u64, mut orders: Vec<Order>) {
+    if t.questions.len() == 0 { return }
+    let i = t.questions[0].at
+    if i >= t.questions[0].ask.queries.len() || n >= t.questions[0].ask.queries[i].options.len() { return }
+    if t.questions[0].ask.queries[i].many {
+        if t.questions[0].picked.contains(n) { t.questions[0].picked.retain { x => x != n } } else { t.questions[0].picked.push(n) }
+        return
+    }
+    let label = t.questions[0].ask.queries[i].options[n].0.clone()
+    t.reply(label, mut orders)
+}
+
+/// Confirms what was picked where several can be.
+pub fn Task.confirm(mut t: Task, mut orders: Vec<Order>) {
+    if t.questions.len() == 0 || t.questions[0].picked.len() == 0 { return }
+    let i = t.questions[0].at
+    let labels: Vec<str> = []
+    for n in 0..t.questions[0].ask.queries[i].options.len() {
+        if t.questions[0].picked.contains(n) { labels.push(t.questions[0].ask.queries[i].options[n].0.clone()) }
+    }
+    t.reply(std.text.join(labels, ", "), mut orders)
+}
+
+/// Answers the question in front in the user's own words, or with a choice. The agent hears when all are answered.
+pub fn Task.reply(mut t: Task, text: str, mut orders: Vec<Order>) {
+    if t.questions.len() == 0 { return }
+    t.questions[0].answers.push(text.clone())
+    t.questions[0].at += 1
+    t.questions[0].picked = []
+    if t.questions[0].at < t.questions[0].ask.queries.len() { return }
+    let q = t.questions.remove(0) catch { _ => return }
+    let line = t.line_for(q)
+    orders.push(.Say { line, text: match q.side { .Claude => capillary.claude.choose(q.ask, q.answers), .Codex => capillary.codex.choose(q.ask, q.answers) } })
+    let said = ""
+    for i in 0..q.answers.len() { said.push("${if i > 0 { "\n" } else { "" }}${q.ask.queries[i].text} ${q.answers[i]}") }
+    t.talk.add(capillary.talk.note(said))
 }
