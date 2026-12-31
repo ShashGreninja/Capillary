@@ -49,3 +49,11 @@ pub enum Event {
     Answered { request: str, ok: bool, body: str },
     Trouble { note: str },
 }
+
+/// A model that can be chosen, and how hard it can be told to think.
+@derive(Eq, Show)
+pub struct Model { id: str, title: str, detail: str, efforts: Vec<str> }
+
+/// Something to type that the program itself understands: a command or a skill.
+@derive(Eq, Show)
+pub struct Command { name: str, detail: str }

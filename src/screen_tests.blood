@@ -80,7 +80,7 @@ test "tiny windows do not break it" {
 }
 
 test "the list finds words in any order" {
-    let l: List = .{ query: tui.TextInputState.single_line(), rows: [
+    let l: List = .{ prompt: "Search", rows: [
         .{ source: .Open { slot: 0 }, title: "Add a flag", detail: "~/work/tool", mark: "●" },
         .{ source: .Saved { id: "1-ab" }, title: "Fix the build", detail: "~/work/site", mark: " " },
     ] }
@@ -92,4 +92,14 @@ test "the list finds words in any order" {
     let text = shown(mut s, task(), true, 80, 24)
     assert text.contains("Fix the build")
     assert !text.contains("Add a flag")
+}
+
+test "a command is found by its name before its description" {
+    let l: List = .{ prompt: "", rows: [
+        .{ source: .Words { text: "" }, title: "/caption", detail: "compact text", mark: " " },
+        .{ source: .Words { text: "" }, title: "/autocompact", detail: "", mark: " " },
+        .{ source: .Words { text: "" }, title: "/compact", detail: "", mark: " " },
+    ] }
+    l.query.set_text("comp")
+    assert l.found() == [2, 1, 0]
 }

@@ -23,7 +23,7 @@ priv fn Mode.codex(m: Mode) -> (str, str) {
 
 @derive(Eq, Show)
 pub enum Order {
-    Start { job: capillary.link.Job },
+    Start { line: u64, job: capillary.link.Job },
     Say { line: u64, text: str },
     Shoot { line: u64, album: capillary.shots.Album, start: bool },
     Hang { line: u64 },
@@ -46,6 +46,10 @@ pub struct Half {
     /// Words sent into a running turn, by the number of their request, until they are accepted.
     steering: Vec<(str, str)> = []
     asked: u64 = 10
+    /// How many times its program was started here.
+    run: u64 = 0
+    models: Vec<capillary.event.Model> = []
+    commands: Vec<capillary.event.Command> = []
 }
 
 /// The project before and after one turn. `entry` is what the user said to begin it.
@@ -139,7 +143,7 @@ priv fn first_line(text: str) -> str {
 }
 
 /// Starts `side`'s program unless it runs already.
-priv fn Task.wake(mut t: Task, side: capillary.event.Side, mut orders: Vec<Order>) {
+pub fn Task.wake(mut t: Task, side: capillary.event.Side, mut orders: Vec<Order>) {
     if t.half(side).live { return }
     let line = line_of(t.slot, side)
     match side {
@@ -147,7 +151,8 @@ priv fn Task.wake(mut t: Task, side: capillary.event.Side, mut orders: Vec<Order
             let args = capillary.claude.arguments(.{
                 mode: t.mode.claude(), model: t.claude.model.clone(), effort: t.claude.effort.clone(), resume: t.claude.session.clone(),
             })
-            orders.push(.Start { job: .{ line, program: "claude", args, cwd: t.folder.clone(), first: capillary.claude.hello("hello") } })
+            t.claude.run += 1
+            orders.push(.Start { line, job: .{ run: t.claude.run, program: "claude", args, cwd: t.folder.clone(), first: capillary.claude.hello("hello") } })
             t.claude.live = true
         }
         .Codex => {
@@ -155,7 +160,10 @@ priv fn Task.wake(mut t: Task, side: capillary.event.Side, mut orders: Vec<Order
             let first = capillary.codex.hello(1)
             first.push(capillary.codex.open(2, .{ cwd: t.folder.clone(), sandbox, approval, model: t.codex.model.clone(), resume: t.codex.session.clone() }))
             first.push(capillary.codex.usage(3))
-            orders.push(.Start { job: .{ line, program: "codex", args: ["app-server"], cwd: t.folder.clone(), first } })
+            first.push(capillary.codex.models(4))
+            first.push(capillary.codex.skills(5, t.folder))
+            t.codex.run += 1
+            orders.push(.Start { line, job: .{ run: t.codex.run, program: "codex", args: ["app-server"], cwd: t.folder.clone(), first } })
             t.codex.live = true
             t.codex.ready = false
         }
@@ -232,18 +240,28 @@ pub fn Task.hear(mut t: Task, side: capillary.event.Side, e: capillary.event.Eve
 }
 
 priv fn Task.answered(mut t: Task, side: capillary.event.Side, request: str, ok: bool, body: str, mut orders: Vec<Order>) -> bool {
-    if side == .Claude { return false }
+    if side == .Claude {
+        if request == "hello" && ok {
+            let (models, commands) = capillary.claude.read_lists(body) catch { _ => return false }
+            t.claude.models = models
+            t.claude.commands = commands
+            return true
+        }
+        return false
+    }
+    if ok && request == "4" { t.codex.models = capillary.codex.read_models(body) catch { _ => [] } }
+    if ok && request == "5" { t.codex.commands = capillary.codex.read_skills(body) catch { _ => [] } }
     let words: Option<str> = .None
     for s in t.codex.steering { if s.0 == request { words = .Some(s.1.clone()) } }
     t.codex.steering.retain { s => s.0 != request }
-    if ok { return false }
+    if ok { return request == "4" || request == "5" }
     if words is .Some(w) {
         // The turn could not be steered, or had just ended. The words are not lost: they go next.
         t.codex.waiting.push(w)
         if !t.codex.busy { t.flush_codex(mut orders) }
         return true
     }
-    if request == "3" { return false }
+    if request == "3" || request == "4" || request == "5" { return false }
     if request == "2" { t.codex.waiting = [] }
     t.codex.busy = false
     t.talk.add(capillary.talk.note("Codex: $body"))
@@ -303,8 +321,10 @@ pub fn Task.turned(mut t: Task, at: u64, undo: bool, files: u64) {
         else { "Note: the user has put back the file changes made after they said \"$what\"." })
 }
 
-/// The program behind `side` is gone. `note` says why, or is empty when that was wanted.
-pub fn Task.lost(mut t: Task, side: capillary.event.Side, note: str) {
+/// The program behind `side` is gone. `note` says why, or is empty when that was wanted. `run` is
+/// which one: news of one that has been replaced already changes nothing.
+pub fn Task.lost(mut t: Task, side: capillary.event.Side, run: u64, note: str) {
+    if run != t.half(side).run { return }
     t.talk.settle(side)
     t.questions.retain { q => q.side != side }
     match side {
@@ -356,6 +376,35 @@ pub fn Task.stop(mut t: Task, mut orders: Vec<Order>) {
 pub fn Task.set_mode(mut t: Task, mode: Mode, mut orders: Vec<Order>) {
     t.mode = mode
     if t.claude.live { orders.push(.Say { line: line_of(t.slot, .Claude), text: capillary.claude.set_mode("mode", mode.claude()) }) }
+}
+
+/// Chooses what the active agent runs on, from its next turn. Empty strings change nothing.
+pub fn Task.choose(mut t: Task, model: str, effort: str, mut orders: Vec<Order>) {
+    match t.side {
+        .Claude => {
+            if !model.is_empty() {
+                t.claude.model = model.clone()
+                if t.claude.live { orders.push(.Say { line: line_of(t.slot, .Claude), text: capillary.claude.set_model("model", model) }) }
+            }
+            if !effort.is_empty() && effort != t.claude.effort {
+                t.claude.effort = effort.clone()
+                // Claude Code takes this only when it starts. It comes back with the next words, knowing all it knew.
+                t.rest(.Claude, mut orders)
+            }
+        }
+        // Codex is told with every turn.
+        .Codex => {
+            if !model.is_empty() { t.codex.model = model.clone() }
+            if !effort.is_empty() { t.codex.effort = effort.clone() }
+        }
+    }
+}
+
+/// Ends an idle agent's program. The next words start it again where it left off.
+pub fn Task.rest(mut t: Task, side: capillary.event.Side, mut orders: Vec<Order>) {
+    if !t.half(side).live || t.half(side).busy { return }
+    orders.push(.Hang { line: line_of(t.slot, side) })
+    t.lost(side, t.half(side).run, "")
 }
 
 @derive(Copy, Eq, Show)

@@ -33,7 +33,6 @@ priv fn start() -> u8
         return 1
     } }
     let app: App = .{ screen: capillary.screen.Screen.new(), tasks: [fresh(0, here)], trusted: capillary.store.is_trusted(here), unsaved: Vec.filled<bool>(SLOTS, false) }
-    let jobs = std.sync.Channel.unbounded<capillary.link.Job>()
     let words = std.sync.Channel.unbounded<capillary.link.Word>()
     let posts: Vec<std.sync.Channel<capillary.link.Post>> = Vec.new_linear()
     for _ in 0..capillary.link.LINES { posts.push_linear(std.sync.Channel.unbounded<capillary.link.Post>()) }
@@ -46,30 +45,31 @@ priv fn start() -> u8
     let code: i32 = 0
     scope {
         let team = Vec.new_linear()
-        for _ in 0..capillary.link.LINES { team.push_linear(fork { capillary.link.work(jobs, posts, words, waker) }) }
+        for i in 0..capillary.link.LINES { team.push_linear(fork { capillary.link.work(i, posts[i], words, waker) }) }
         let ticker = fork { capillary.link.tick(starts, busy, words, waker) }
         code = tui.run(mut rt, mut app, config, bell, words,
             { a, v => capillary.screen.draw(mut a.screen, a.tasks[a.at], others(a), a.trusted, v.now(), mut v) },
             { a, move w => {
-                let r = take(mut a, w, jobs, posts)
+                let r = take(mut a, w, posts)
                 beat(a, starts, busy)
                 r
             } },
             { a, e, bytes => {
-                let r = key(mut a, e, bytes, jobs, posts)
+                let r = key(mut a, e, bytes, posts)
                 beat(a, starts, busy)
                 r
             } })
         for i in 0..app.tasks.len() { keep(mut app, i) }
         busy.store(false, .Relaxed)
         starts.close()
-        for p in posts { let _ = p.send(.Hang) }
-        jobs.close()
+        for i in 0..posts.len() {
+            let _ = posts[i].send(.Hang)
+            posts[i].close()
+        }
         team.drain_with { move w => { let _ = w.join() } }
         let _ = ticker.join()
     }
     bell.close()
-    jobs.release()
     starts.release()
     words.release()
     posts.drain_with { move p => p.release() }
@@ -154,12 +154,73 @@ priv fn open_list(mut a: App) needs { std.sys.Env, std.sys.Fs } {
     for c in capillary.store.cards() {
         if !open.contains(c.id) { rows.push(.{ source: .Saved { id: c.id.clone() }, title: c.title.clone(), detail: c.folder.clone(), mark: " " }) }
     }
-    a.screen.list = .Some(.{ rows, query: tui.TextInputState.single_line() })
+    a.screen.list = .Some(.{ prompt: "Type to search your tasks", rows })
+}
+
+/// Offers what the active agent can run on. Its program must run to say so, which costs nothing.
+priv fn open_models(mut a: App, mut orders: Vec<capillary.task.Order>) {
+    let side = a.tasks[a.at].side
+    a.tasks[a.at].wake(side, mut orders)
+    let h = a.tasks[a.at].half(a.tasks[a.at].side).models.clone()
+    if h.len() == 0 {
+        a.screen.hint = "Asking ${a.tasks[a.at].side.title()} for its models; press F3 again in a moment"
+        return
+    }
+    let rows: Vec<capillary.screen.Row> = []
+    for m in h { rows.push(.{ source: .Model { id: m.id.clone() }, title: m.title.clone(), detail: m.detail.clone(), mark: " " }) }
+    a.screen.list = .Some(.{ prompt: "Which model? Its next turn uses it", rows })
+}
+
+/// The levels the chosen model knows.
+priv fn open_efforts(mut a: App, model: str) {
+    let rows: Vec<capillary.screen.Row> = []
+    for m in a.tasks[a.at].half(a.tasks[a.at].side).models {
+        if m.id != model { continue }
+        for e in m.efforts { rows.push(.{ source: .Effort { level: e.clone() }, title: e.clone(), detail: "", mark: " " }) }
+    }
+    if rows.len() > 0 { a.screen.list = .Some(.{ prompt: "How hard should it think? Esc leaves this as it is", rows }) }
+}
+
+priv fn open_commands(mut a: App, mut orders: Vec<capillary.task.Order>) {
+    let side = a.tasks[a.at].side
+    a.tasks[a.at].wake(side, mut orders)
+    let rows: Vec<capillary.screen.Row> = []
+    for k in a.tasks[a.at].half(a.tasks[a.at].side).commands {
+        rows.push(.{ source: .Words { text: "${k.name} " }, title: k.name.clone(), detail: k.detail.clone(), mark: " " })
+    }
+    if rows.len() == 0 {
+        a.screen.hint = "Asking ${a.tasks[a.at].side.title()} for its commands; press / again in a moment"
+        return
+    }
+    a.screen.list = .Some(.{ prompt: "Commands and skills of ${a.tasks[a.at].side.title()}", rows })
+}
+
+/// Offers the project's files: what git knows of, without what it ignores.
+priv fn open_files(mut a: App) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for x in ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"] { std.sys.arg(mut cmd, x) }
+    std.sys.in_dir(mut cmd, a.tasks[a.at].folder)
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out = std.sys.Process.run(cmd) catch { _ => {
+        let _ = a.screen.input.insert("@")
+        return
+    } }
+    let rows: Vec<capillary.screen.Row> = []
+    for f in out.stdout.split("\u{0}") {
+        if !f.is_empty() { rows.push(.{ source: .Words { text: "@$f " }, title: f.clone(), detail: "", mark: " " }) }
+    }
+    a.screen.list = .Some(.{ prompt: "Which file?", rows })
 }
 
 /// Goes to the chosen row, bringing the task back from its files if it is not open.
-priv fn choose(mut a: App, source: capillary.screen.Source) needs { std.sys.Env, std.sys.Fs } {
+priv fn choose(mut a: App, source: capillary.screen.Source, mut orders: Vec<capillary.task.Order>) needs { std.sys.Env, std.sys.Fs } {
     match source {
+        .Model { id } => {
+            a.tasks[a.at].choose(id, "", mut orders)
+            open_efforts(mut a, id)
+        }
+        .Effort { level } => a.tasks[a.at].choose("", level, mut orders),
+        .Words { text } => { let _ = a.screen.input.insert(text) }
         .Open { slot } => show(mut a, slot),
         .Saved { id } => {
             for c in capillary.store.cards() {
@@ -235,12 +296,14 @@ priv fn go_back(mut a: App, u: capillary.screen.Undo) needs { std.sys.Process, s
 }
 
 /// Keys while the list is open.
-priv fn press_in_list(mut a: App, move l: capillary.screen.List, code: u32, mods: u8) needs { std.sys.Env, std.sys.Fs } {
+priv fn press_in_list(mut a: App, move l: capillary.screen.List, code: u32, mods: u8, mut orders: Vec<capillary.task.Order>) needs { std.sys.Env, std.sys.Fs } {
     a.screen.list = .None
     let found = l.found()
     if code == terminal.KEY_ESCAPE { return }
-    if code == terminal.KEY_ENTER {
-        if l.at < found.len() { choose(mut a, l.rows[found[l.at]].source) }
+    // Nothing chosen for / or @: what was typed is meant as it stands.
+    if code == ' ' && found.len() == 0 { return }
+    if code == terminal.KEY_ENTER || code == terminal.KEY_TAB {
+        if l.at < found.len() { choose(mut a, l.rows[found[l.at]].source, mut orders) }
         return
     }
     if code == terminal.KEY_UP { l.at -= std.num.min(l.at, 1) }
@@ -250,10 +313,10 @@ priv fn press_in_list(mut a: App, move l: capillary.screen.List, code: u32, mods
 }
 
 /// Does what a task asked for.
-priv fn carry_out(move orders: Vec<capillary.task.Order>, jobs: std.sync.Channel<capillary.link.Job>, posts: Vec<std.sync.Channel<capillary.link.Post>>) {
+priv fn carry_out(move orders: Vec<capillary.task.Order>, posts: Vec<std.sync.Channel<capillary.link.Post>>) {
     for o in move orders {
         match move o {
-            .Start { job } => { let _ = jobs.send(move job) }
+            .Start { line, job } => { let _ = posts[line].send(.Start { job }) }
             .Say { line, text } => { let _ = posts[line].send(.Say { text }) }
             .Shoot { line, album, start } => { let _ = posts[line].send(.Shoot { album, start }) }
             .Hang { line } => { let _ = posts[line].send(.Hang) }
@@ -262,7 +325,7 @@ priv fn carry_out(move orders: Vec<capillary.task.Order>, jobs: std.sync.Channel
 }
 
 /// Takes in what a worker reported, or a click.
-priv fn take(mut a: App, w: capillary.link.Word, jobs: std.sync.Channel<capillary.link.Job>, posts: Vec<std.sync.Channel<capillary.link.Post>>) -> tui.Action
+priv fn take(mut a: App, w: capillary.link.Word, posts: Vec<std.sync.Channel<capillary.link.Post>>) -> tui.Action
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
 {
     let orders: Vec<capillary.task.Order> = []
@@ -284,8 +347,8 @@ priv fn take(mut a: App, w: capillary.link.Word, jobs: std.sync.Channel<capillar
                 if e is .TurnEnded { .. } | .Ready { .. } | .Done { .. } { keep(mut a, slot) }
             }
         }
-        .Ended { line, note } => {
-            a.tasks[line / 2].lost(capillary.task.side_of(line), note)
+        .Ended { line, run, note } => {
+            a.tasks[line / 2].lost(capillary.task.side_of(line), run, note)
             a.unsaved[line / 2] = true
             keep(mut a, line / 2)
             changed = true
@@ -302,7 +365,7 @@ priv fn take(mut a: App, w: capillary.link.Word, jobs: std.sync.Channel<capillar
             changed = true
         }
     }
-    carry_out(move orders, jobs, posts)
+    carry_out(move orders, posts)
     if changed { .Redraw } else { .None }
 }
 
@@ -326,7 +389,7 @@ priv fn send(mut a: App, text: str, mut orders: Vec<capillary.task.Order>) needs
     a.screen.up = 0
 }
 
-priv fn key(mut a: App, e: terminal.Event, bytes: [u8], jobs: std.sync.Channel<capillary.link.Job>, posts: Vec<std.sync.Channel<capillary.link.Post>>) -> tui.Action
+priv fn key(mut a: App, e: terminal.Event, bytes: [u8], posts: Vec<std.sync.Channel<capillary.link.Post>>) -> tui.Action
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     let orders: Vec<capillary.task.Order> = []
@@ -345,7 +408,7 @@ priv fn key(mut a: App, e: terminal.Event, bytes: [u8], jobs: std.sync.Channel<c
         }
         _ => .None,
     }
-    carry_out(move orders, jobs, posts)
+    carry_out(move orders, posts)
     action
 }
 
@@ -385,7 +448,7 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
         return .Redraw
     }
     if a.screen.list is .Some(_) {
-        if std.mem.take(mut a.screen.list) is .Some(l) { press_in_list(mut a, move l, code, mods) }
+        if std.mem.take(mut a.screen.list) is .Some(l) { press_in_list(mut a, move l, code, mods, mut orders) }
         return .Redraw
     }
     if a.screen.input.is_empty() && !ctrl {
@@ -404,6 +467,9 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
     }
     if code == terminal.KEY_F1 { a.screen.help = true }
     else if code == terminal.KEY_F1 + 1 { a.screen.theme = (a.screen.theme + 1) % capillary.theme.NAMES.len() }
+    else if code == terminal.KEY_F1 + 2 { open_models(mut a, mut orders) }
+    else if code == '/' && !ctrl && a.screen.input.is_empty() { open_commands(mut a, mut orders) }
+    else if code == '@' && !ctrl && at_word_start(a.screen.input) { open_files(mut a) }
     else if ctrl && code == 't' { a.tasks[a.at].switch(mut orders) }
     else if ctrl && code == 'n' { begin(mut a) }
     else if ctrl && code == 'b' { look_back(mut a, true) }
@@ -432,6 +498,14 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
         }
     }
     .Redraw
+}
+
+/// Whether the next letter begins a word, so that e-mail addresses do not open the list of files.
+priv fn at_word_start(input: tui.TextInputState) -> bool {
+    let at = input.caret()
+    if at == 0 { return true }
+    let before = input.text().byte(at - 1)
+    before == ' ' || before == '\n'
 }
 
 /// Steps through what was said before. False when there is nothing that way.

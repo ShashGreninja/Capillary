@@ -5,18 +5,18 @@ namespace capillary.link
 /// How many programs can run at once: two for each of eight sessions.
 pub const LINES: u64 = 16
 
-/// A program to start. What it says is reported under `line`.
+/// A program to start. `run` tells apart the programs that ran on the same line one after another.
 @derive(Eq, Show)
-pub struct Job { line: u64, program: str, args: Vec<str>, cwd: str, first: str }
+pub struct Job { run: u64, program: str, args: Vec<str>, cwd: str, first: str }
 
-/// Something for a running program: a line to say to it, or the wish that it ends. `Shoot` takes a
+/// Something for a line: a program to start on it, words for that program, or the wish that it ends. `Shoot` takes a
 /// picture of the project first, so that whatever is said next cannot change a file before it.
-pub enum Post { Say { text: str }, Shoot { album: capillary.shots.Album, start: bool }, Hang }
+pub enum Post { Start { job: Job }, Say { text: str }, Shoot { album: capillary.shots.Album, start: bool }, Hang }
 
 /// What a worker reports. Clicks, and the ticks that turn the
 /// mark of a working agent, take the same way to the main loop, since it waits on one channel.
 @derive(Eq, Show)
-pub enum Word { Said { line: u64, text: str }, Ended { line: u64, note: str }, Shot { line: u64, start: bool, name: str, note: str }, Clicked { entry: u64 }, Tick }
+pub enum Word { Said { line: u64, text: str }, Ended { line: u64, run: u64, note: str }, Shot { line: u64, start: bool, name: str, note: str }, Clicked { entry: u64 }, Tick }
 
 /// While a program is busy, the wait for its next words. A line to say waits at most this long.
 priv const BUSY_NS: u64 = 8_000_000
@@ -27,17 +27,31 @@ priv const QUIET: u64 = 60
 /// A line longer than this is not a message but a fault.
 priv const LONGEST: u64 = 64 * 1024 * 1024
 
-/// Takes jobs until `jobs` closes. `tell` must not block for long.
-pub fn work(jobs: std.sync.Channel<Job>, posts: Vec<std.sync.Channel<Post>>, words: std.sync.Channel<Word>, waker: terminal.Waker)
+/// Serves one line until `posts` closes. Since one worker sees everything for its line in order, a
+/// program that is started again never overlaps with the one before.
+pub fn work(line: u64, posts: std.sync.Channel<Post>, words: std.sync.Channel<Word>, waker: terminal.Waker)
     needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys }
 {
     while true {
-        let job = jobs.recv() catch { _ => return }
-        let line = job.line
-        let note = try { run(job, posts[line], words, waker)? } catch { std.sys.IoError { kind, .. } => trouble(job.program, kind) }
-        let _ = words.send(.Ended { line, note })
-        let _ = waker.wake()
+        match posts.recv() catch { _ => return } {
+            .Start { job } => {
+                let note = try { run(line, job, posts, words, waker)? } catch { std.sys.IoError { kind, .. } => trouble(job.program, kind) }
+                let _ = words.send(.Ended { line, run: job.run, note })
+                let _ = waker.wake()
+            }
+            .Shoot { album, start } => shoot(line, album, start, words, waker),
+            // Nobody is there to hear it.
+            .Say { .. } | .Hang => {}
+        }
     }
+}
+
+priv fn shoot(line: u64, album: capillary.shots.Album, start: bool, words: std.sync.Channel<Word>, waker: terminal.Waker)
+    needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys }
+{
+    let (name, note) = try { (capillary.shots.take(album)?, "") } catch { capillary.shots.Trouble.Failed { why } => ("", why.clone()) }
+    let _ = words.send(.Shot { line, start, name, note })
+    let _ = waker.wake()
 }
 
 priv fn trouble(program: str, kind: std.sys.IoKind) -> str {
@@ -63,7 +77,7 @@ pub fn tick(starts: std.sync.Channel<bool>, busy: std.sync.Atomic<bool>, words: 
 }
 
 /// Runs one program to its end. The result is empty when it was asked to end or ended well.
-priv fn run(job: Job, posts: std.sync.Channel<Post>, words: std.sync.Channel<Word>, waker: terminal.Waker) -> str
+priv fn run(line: u64, job: Job, posts: std.sync.Channel<Post>, words: std.sync.Channel<Word>, waker: terminal.Waker) -> str
     needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } fails { std.sys.IoError }
 {
     let cmd = std.sys.command(job.program)
@@ -87,12 +101,12 @@ priv fn run(job: Job, posts: std.sync.Channel<Post>, words: std.sync.Channel<Wor
                     continue
                 }
                 .Shoot { album, start } => {
-                    let (name, note) = try { (capillary.shots.take(album)?, "") } catch { capillary.shots.Trouble.Failed { why } => ("", why.clone()) }
-                    let _ = words.send(.Shot { line: job.line, start, name, note })
-                    let _ = waker.wake()
+                    shoot(line, album, start, words, waker)
                     quiet = 0
                     continue
                 }
+                // Only ever sent after `Hang`, which ends this program first.
+                .Start { .. } => continue,
                 .Hang => {
                     hung = true
                     break
@@ -109,7 +123,7 @@ priv fn run(job: Job, posts: std.sync.Channel<Post>, words: std.sync.Channel<Wor
         }
         if got == 0 { break }
         quiet = 0
-        if hand_over(job.line, mut heard, mut seen, words) { let _ = waker.wake() }
+        if hand_over(line, mut heard, mut seen, words) { let _ = waker.wake() }
         if heard.len() > LONGEST { break }
     }
     if hung {

@@ -234,6 +234,40 @@ pub fn usage(id: u64) -> str { call(id, "account/rateLimits/read", "{}") }
 
 pub fn models(id: u64) -> str { call(id, "model/list", "{}") }
 
+pub fn skills(id: u64, folder: str) -> str { call(id, "skills/list", "{\"cwds\":[${std.json.encode(folder)}]}") }
+
+/// The models in the answer to `models`.
+pub fn read_models(body: str) -> Vec<capillary.event.Model> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let out: Vec<capillary.event.Model> = []
+    let list = std.json.Cursor.new(bytes.view_of()).field("data")?
+    while list.next_elem()? is .Some(m) {
+        if m.bool_or("hidden", false)? { continue }
+        let efforts: Vec<str> = []
+        if m.opt_field("supportedReasoningEfforts")? is .Some(found) {
+            let levels = found
+            while levels.next_elem()? is .Some(e) { efforts.push(e.str_or("reasoningEffort", "")?) }
+        }
+        out.push(.{ id: m.str_or("model", "")?, title: m.str_or("displayName", "")?, detail: m.str_or("description", "")?, efforts })
+    }
+    out
+}
+
+/// The skills in the answer to `skills`. Codex takes `$name` where Claude takes `/name`.
+pub fn read_skills(body: str) -> Vec<capillary.event.Command> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let out: Vec<capillary.event.Command> = []
+    let folders = std.json.Cursor.new(bytes.view_of()).field("data")?
+    while folders.next_elem()? is .Some(f) {
+        let list = f.field("skills")?
+        while list.next_elem()? is .Some(k) {
+            if !k.bool_or("enabled", true)? { continue }
+            out.push(.{ name: "$$${k.str_or("name", "")?}", detail: k.str_or("description", "")? })
+        }
+    }
+    out
+}
+
 pub fn allow(ask: capillary.event.Ask, for_session: bool) -> str {
     decide(ask, if for_session { "acceptForSession" } else { "accept" })
 }

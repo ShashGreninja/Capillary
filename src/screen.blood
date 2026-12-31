@@ -26,25 +26,41 @@ pub struct Screen {
 /// What undoing a turn, or doing it again, would change. `clash` lists files changed since by someone else.
 pub struct Undo { back: bool, at: u64, title: str, now: str, to: str, files: Vec<str>, clash: Vec<str> }
 
-/// The list of tasks: those that are open, then those saved earlier.
-pub struct List { rows: Vec<Row>, query: tui.TextInputState, at: u64 = 0 }
+/// Something to choose from. `prompt` stands where the search is typed.
+pub struct List { prompt: str, rows: Vec<Row>, query: tui.TextInputState = tui.TextInputState.single_line(), at: u64 = 0 }
 
 @derive(Eq, Show)
-pub enum Source { Open { slot: u64 }, Saved { id: str } }
+pub enum Source {
+    Open { slot: u64 },
+    Saved { id: str },
+    Model { id: str },
+    Effort { level: str },
+    /// Words to put into the input.
+    Words { text: str },
+}
 
 pub struct Row { source: Source, title: str, detail: str, mark: str }
 
-/// The places in `rows` that fit what was typed, in their own order.
+/// The places in `rows` that fit what was typed: names that begin with it, then names that hold it,
+/// then the rest, each in their own order.
 pub fn List.found(l: List) -> Vec<u64> {
     let want = std.text.ascii_lower_str(l.query.text().trim())
-    let out: Vec<u64> = []
+    let begins: Vec<u64> = []
+    let holds: Vec<u64> = []
+    let rest: Vec<u64> = []
     for i in 0..l.rows.len() {
-        let all = std.text.ascii_lower_str("${l.rows[i].title} ${l.rows[i].detail}")
+        let title = std.text.ascii_lower_str(l.rows[i].title)
+        let all = "$title ${std.text.ascii_lower_str(l.rows[i].detail)}"
         let fits = true
         for w in want.split(" ") { if !all.contains(w) { fits = false } }
-        if fits { out.push(i) }
+        if !fits { continue }
+        if title.starts_with(want) || title.starts_with("/$want") || title.starts_with("$$$want") { begins.push(i) }
+        else if title.contains(want) { holds.push(i) }
+        else { rest.push(i) }
     }
-    out
+    for i in holds { begins.push(i) }
+    for i in rest { begins.push(i) }
+    begins
 }
 
 /// Forgets the layout, when another task is shown.
@@ -231,14 +247,17 @@ priv fn list(l: List, cols: u64, rows: u64, c: capillary.theme.Theme, mut v: tui
     let from = if at >= room { at + 1 - room } else { 0 }
     v.overlay("list", tui.Overlay { background: c.raised, border_color: c.line, border: .Rounded, padding: tui.Insets.xy(1, 0), width: .Fixed(width.to_u16()), anchor: .TopCenter, offset_y: 2 }) { v =>
         let typed = l.query.text()
-        v.text(if typed.is_empty() { "Type to search your tasks" } else { typed }, foreground: if typed.is_empty() { c.quiet } else { c.text }, background: c.raised, bold: !typed.is_empty())
+        v.text(if typed.is_empty() { l.prompt } else { typed }, foreground: if typed.is_empty() { c.quiet } else { c.text }, background: c.raised, bold: !typed.is_empty())
         v.spacer(.Fill, .Fixed(1))
         if found.len() == 0 { v.text("Nothing found", foreground: c.quiet, background: c.raised) }
         for k in from..std.num.min(found.len(), from + room) {
             let r = l.rows[found[k]]
             let back = if k == at { c.field } else { c.raised }
             let inner = width - 4
-            let detail = ui.tokens.fit(capillary.page.clean(r.detail), inner / 2, .Left)
+            // Paths say most at their end, descriptions at their start.
+            let is_path = r.source is .Open { .. } | .Saved { .. }
+            let named = std.num.min(capillary.page.clean(r.title).str_width(), inner / 2)
+            let detail = ui.tokens.fit(capillary.page.clean(r.detail.split("\n")[0]), std.num.max(inner - named, 6) - 6, if is_path { .Left } else { .Right })
             let title = ui.tokens.fit(capillary.page.clean(r.title), inner - std.num.min(inner - 4, detail.str_width() + 4), .Right)
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: back, justify: .SpaceBetween }) { v =>
                 v.rich(tui.TextOptions { background: back }) { v =>
@@ -249,7 +268,7 @@ priv fn list(l: List, cols: u64, rows: u64, c: capillary.theme.Theme, mut v: tui
             }
         }
         v.spacer(.Fill, .Fixed(1))
-        v.text("Enter  open     Esc  back", foreground: c.quiet, background: c.raised)
+        v.text("Enter  choose     Esc  back", foreground: c.quiet, background: c.raised)
     }
 }
 
@@ -357,7 +376,7 @@ priv fn usage(allowances: Vec<capillary.event.Allowance>) -> str {
     s
 }
 
-pub const KEYS: [(str, str); 16] = [
+pub const KEYS: [(str, str); 18] = [
     ("Enter", "Send. While an agent works, add to what it is doing"),
     ("Shift+Enter, Ctrl+J", "New line"),
     ("Esc", "Stop the agent"),
@@ -365,6 +384,8 @@ pub const KEYS: [(str, str); 16] = [
     ("Ctrl+N", "Start another task in this folder"),
     ("Ctrl+P", "All tasks, open and saved"),
     ("Ctrl+Left, Ctrl+Right", "Go to the next open task"),
+    ("F3", "Choose the model and how hard it thinks"),
+    ("/ and @", "Commands and skills; files of the project"),
     ("Shift+Tab", "Read only, Ask, Auto-edit"),
     ("Y, A, N", "Answer a question: yes, always, no"),
     ("Ctrl+B, Ctrl+F", "Undo the last turn's changes, or put them back"),

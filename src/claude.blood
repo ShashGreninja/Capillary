@@ -171,6 +171,35 @@ pub fn say(text: str) -> str {
 /// The first line to send. Its answer lists the models, commands and helpers there are.
 pub fn hello(request: str) -> str { control(request, "\"subtype\":\"initialize\"") }
 
+/// The models and commands in the answer to `hello`.
+pub fn read_lists(body: str) -> (Vec<capillary.event.Model>, Vec<capillary.event.Command>) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(body)
+    let all = std.json.Cursor.new(bytes.view_of())
+    let models: Vec<capillary.event.Model> = []
+    if all.opt_field("models")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(m) {
+            let efforts: Vec<str> = []
+            if m.opt_field("supportedEffortLevels")? is .Some(some) {
+                let levels = some
+                while levels.next_elem()? is .Some(e) { efforts.push(e.as_str()?) }
+            }
+            models.push(.{ id: m.str_or("value", "")?, title: m.str_or("displayName", "")?, detail: m.str_or("description", "")?, efforts })
+        }
+    }
+    let commands: Vec<capillary.event.Command> = []
+    if all.opt_field("commands")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(k) {
+            let name = k.str_or("name", "")?
+            // These change Claude Code's own screen, which is not there, or are done by Capillary.
+            let hidden = match name { "clear" | "color" | "config" | "model" | "effort" | "focus" | "output-style" | "rename" => true, _ => name.starts_with("_") }
+            if !hidden { commands.push(.{ name: "/$name", detail: k.str_or("description", "")? }) }
+        }
+    }
+    (models, commands)
+}
+
 pub fn stop(request: str) -> str { control(request, "\"subtype\":\"interrupt\"") }
 
 pub fn set_model(request: str, model: str) -> str {
