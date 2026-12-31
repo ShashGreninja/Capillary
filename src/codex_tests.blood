@@ -1,0 +1,83 @@
+/// The shapes here follow the protocol description that Codex 0.180.0 writes about itself.
+namespace capillary.codex
+
+priv fn one(line: str) -> Vec<capillary.event.Event> fails { std.json.Bad } {
+    let out: Vec<capillary.event.Event> = []
+    read(line, mut out)?
+    out
+}
+
+test "opening a conversation gives the session to resume" {
+    let out = one(r#"{"id":2,"result":{"thread":{"id":"th1"},"model":"gpt-6-luna"}}"#)?
+    assert out[0] == .Ready { session: "th1", model: "gpt-6-luna" }
+    let .Answered { request, ok, .. } = out[1] else { assert false; return }
+    assert request == "2"
+    assert ok
+}
+
+test "a refused request says why" {
+    assert one(r#"{"id":3,"error":{"code":-32600,"message":"no such thread"}}"#)?[0] == .Answered { request: "3", ok: false, body: "no such thread" }
+}
+
+test "text and turns" {
+    assert one(r#"{"method":"turn/started","params":{"threadId":"th1","turn":{"id":"u1","items":[],"status":"inProgress"}}}"#)?[0] == .TurnStarted { id: "u1" }
+    assert one(r#"{"method":"item/agentMessage/delta","params":{"threadId":"th1","turnId":"u1","itemId":"i1","delta":"do"}}"#)?[0] == .Text { within: "", text: "do" }
+    assert one(r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"i1","text":"done"}}}"#)?[0] == .TextEnd { within: "" }
+    assert one(r#"{"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"u1","items":[],"status":"interrupted","error":null}}}"#)?[0] == .TurnEnded { end: .Stopped, note: "" }
+}
+
+test "a spent plan is told apart from other failures" {
+    let spent = one(r#"{"method":"turn/completed","params":{"turn":{"id":"u1","status":"failed","error":{"message":"Usage limit reached","codexErrorInfo":"usageLimitExceeded"}}}}"#)?
+    assert spent[0] == .TurnEnded { end: .LimitReached, note: "Usage limit reached" }
+    let broken = one(r#"{"method":"turn/completed","params":{"turn":{"id":"u1","status":"failed","error":{"message":"lost","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":502}}}}}}"#)?
+    assert broken[0] == .TurnEnded { end: .Failed, note: "lost" }
+}
+
+test "a command is shown without the shell around it" {
+    let out = one(r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"/bin/bash -lc 'ls -la'","cwd":"/w","status":"inProgress"}}}"#)?
+    assert out[0] == .Began { act: .{ id: "c1", verb: "Run", target: "ls -la", detail: "/w" } }
+    let end = one(r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"ls","cwd":"/w","status":"failed","aggregatedOutput":"no\n","exitCode":2}}}"#)?
+    assert end[0] == .Done { act: "c1", ok: false, output: "no\n" }
+}
+
+test "edits list their files" {
+    let out = one(r#"{"method":"item/started","params":{"item":{"type":"fileChange","id":"f1","status":"inProgress","changes":[{"path":"a.txt","kind":{"type":"add"},"diff":"one"},{"path":"b.txt","kind":{"type":"delete"},"diff":""}]}}}"#)?
+    let .Began { act } = out[0] else { assert false; return }
+    assert act.target == "a.txt, b.txt"
+}
+
+test "questions are answered under the same number" {
+    let out = one(r#"{"id":0,"method":"item/commandExecution/requestApproval","params":{"itemId":"c1","threadId":"th1","turnId":"u1","command":"/bin/bash -lc 'touch a'","reason":"needs to write"}}"#)?
+    let .Asks { ask } = out[0] else { assert false; return }
+    assert ask.target == "touch a"
+    assert allow(ask, false) == "{\"id\":0,\"result\":{\"decision\":\"accept\"}}\n"
+    assert allow(ask, true).contains("acceptForSession")
+    assert refuse(ask).contains("decline")
+}
+
+test "a question Capillary does not know is never accepted" {
+    let out = one(r#"{"id":"q9","method":"item/tool/requestUserInput","params":{"itemId":"x"}}"#)?
+    let .Asks { ask } = out[0] else { assert false; return }
+    assert ask.verb == ""
+    assert allow(ask, true).contains("\"id\":\"q9\",\"error\"")
+}
+
+test "allowances are named by their length" {
+    let out = one(r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":97,"windowDurationMins":300,"resetsAt":1798707789},"secondary":{"usedPercent":22,"windowDurationMins":10080,"resetsAt":1799229389}}}}"#)?
+    let .Usage { allowances } = out[0] else { assert false; return }
+    assert allowances[0] == .{ name: "5 hours", percent: 97, resets: 1798707789 }
+    assert allowances[1].name == "week"
+}
+
+test "every request is one line of JSON" {
+    let lines: Vec<str> = [
+        open(2, .{ cwd: "/w \"x\"", model: "m" }), open(3, .{ cwd: "/w", resume: "th1" }), say(4, "th1", "two\nlines", effort: "low"),
+        steer(5, "th1", "u1", "also"), stop(6, "th1", "u1"), usage(7), models(8),
+    ]
+    for line in lines {
+        assert line.lines().len() == 1
+        let _ = std.json.Doc.parse(line.trim())?
+    }
+    assert open(3, .{ cwd: "/w", resume: "th1" }).contains("thread/resume")
+    assert hello(1).lines().len() == 2
+}

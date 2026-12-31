@@ -1,0 +1,73 @@
+/// Small system programs stand in for the agents here, so nothing costs anything.
+namespace capillary.link
+
+/// Runs one job on a worker, passing on `say` first, and returns everything it reported.
+priv fn session(job: Job, say: Vec<str>, hang: bool) -> Vec<Word>
+    needs { std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc }
+{
+    let jobs = std.sync.Channel.new<Job>(4)
+    let words = std.sync.Channel.unbounded<Word>()
+    let posts: Vec<std.sync.Channel<Post>> = Vec.new_linear()
+    posts.push_linear(std.sync.Channel.unbounded<Post>())
+    let bell = terminal.WakeChannel.open()
+    let waker = bell.waker()
+    for s in say { let _ = posts[0].send(.Say { text: s.clone() }) }
+    let _ = jobs.send(job.clone())
+    let got: Vec<Word> = []
+    scope {
+        let worker = fork { work(jobs, posts, words, waker) }
+        while true {
+            let word = words.recv() catch { _ => break }
+            let over = word is .Ended { .. }
+            got.push(move word)
+            if over { break }
+            if hang { let _ = posts[0].send(.Hang) }
+        }
+        jobs.close()
+        let _ = worker.join()
+    }
+    bell.close()
+    jobs.release()
+    words.release()
+    posts.drain_with { move p => p.release() }
+    got
+}
+
+priv fn shell(script: str) -> Job { .{ line: 0, program: "sh", args: ["-c", script.clone()], cwd: "/", first: "" } }
+
+test "lines go in and come back whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let got = session(.{ line: 0, program: "head", args: ["-n", "3"], cwd: "/", first: "one\n" }, ["two\nth", "ree\n"], false)
+        assert got == [.Said { line: 0, text: "one" }, .Said { line: 0, text: "two" }, .Said { line: 0, text: "three" }, .Ended { line: 0, note: "" }]
+    }
+}
+
+test "a failing program's last complaint is passed on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let got = session(shell("echo first >&2; echo 'not signed in' >&2; exit 1"), [], false)
+        assert got == [.Ended { line: 0, note: "sh: not signed in" }]
+    }
+}
+
+test "a missing program is named" {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let got = session(.{ line: 0, program: "no-such-agent", args: [], cwd: "/", first: "" }, [], false)
+        assert got == [.Ended { line: 0, note: "no-such-agent is not installed, or not on your PATH." }]
+    }
+}
+
+test "a line much longer than a pipe holds arrives in one piece" {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let got = session(shell("head -c 3000000 /dev/zero | tr '\\\\0' x; echo"), [], false)
+        assert got.len() == 2
+        let .Said { text, .. } = got[0] else { assert false; return }
+        assert text.len() == 3000000
+    }
+}
+
+test "a program that will not leave is ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let got = session(shell("trap '' TERM HUP; echo up; while :; do sleep 0.2; done"), [], true)
+        assert got == [.Said { line: 0, text: "up" }, .Ended { line: 0, note: "" }]
+    }
+}

@@ -1,0 +1,242 @@
+/// Speaks to Codex, run as `codex app-server` with JSON-RPC lines both ways.
+namespace capillary.codex
+
+/// Reads one line from the program and adds what it means to `out`. Kinds of message this does
+/// not know are skipped: Codex marks this protocol as experimental, and it grows.
+pub fn read(line: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let m = std.json.Cursor.new(bytes.view_of())
+    let method = m.str_or("method", "")?
+    if method.is_empty() { return read_answer(m, mut out)? }
+    let p = m.field("params")?
+    if m.opt_field("id")? is .Some(id) { return read_request(method, move text_of(id)?, p, mut out)? }
+    match method {
+        "turn/started" => out.push(.TurnStarted { id: p.field("turn")?.str_or("id", "")? }),
+        "item/agentMessage/delta" => out.push(.Text { within: "", text: p.str_or("delta", "")? }),
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => out.push(.Thinking),
+        "item/commandExecution/outputDelta" => out.push(.Output { act: p.str_or("itemId", "")?, text: p.str_or("delta", "")? }),
+        "item/started" => read_item(p.field("item")?, false, mut out)?,
+        "item/completed" => read_item(p.field("item")?, true, mut out)?,
+        "serverRequest/resolved" => {
+            if p.opt_field("requestId")? is .Some(id) { out.push(.Unasked { token: text_of(id)? }) }
+        }
+        "account/rateLimits/updated" => read_usage(p.field("rateLimits")?, mut out)?,
+        "turn/completed" => read_end(p.field("turn")?, mut out)?,
+        "error" => {
+            // Codex tries again by itself after some errors; the last one also ends the turn.
+            if p.bool_or("willRetry", false)? { out.push(.Trouble { note: p.field("error")?.str_or("message", "")? }) }
+        }
+        _ => {}
+    }
+}
+
+/// Numbers and strings can both name a request. Either is kept exactly as it was written.
+priv fn text_of(id: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_slice(id.raw()?) ?? "" }
+
+priv fn read_answer(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let request = if m.opt_field("id")? is .Some(id) { text_of(id)? } else { "" }
+    if m.opt_field("error")? is .Some(error) {
+        out.push(.Answered { request, ok: false, body: error.str_or("message", "")? })
+    } else if m.opt_field("result")? is .Some(result) {
+        if result.kind()? == .Object {
+            if result.opt_field("thread")? is .Some(thread) {
+                out.push(.Ready { session: thread.str_or("id", "")?, model: result.str_or("model", "") catch { _ => "" } })
+            }
+            if result.opt_field("rateLimits")? is .Some(limits) { read_usage(limits, mut out)? }
+        }
+        out.push(.Answered { request, ok: true, body: std.text.from_utf8_slice(result.raw()?) ?? "" })
+    }
+}
+
+priv fn read_item(item: std.json.Cursor, ended: bool, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let id = item.str_or("id", "")?
+    let kind = item.str_or("type", "")?
+    if kind == "agentMessage" {
+        if ended { out.push(.TextEnd { within: "" }) }
+        return
+    }
+    let (verb, target, detail) = describe(kind, item)?
+    if verb.is_empty() { return }
+    if !ended {
+        out.push(.Began { act: .{ id, verb, target, detail } })
+        return
+    }
+    let status = item.str_or("status", "completed") catch { _ => "completed" }
+    let output = match kind {
+        "commandExecution" => item.str_or("aggregatedOutput", "")?,
+        "fileChange" => changes(item)?.1,
+        "mcpToolCall" => {
+            if item.opt_field("error")? is .Some(e) { e.str_or("message", "")? }
+            else if item.opt_field("result")? is .Some(r) { std.text.from_utf8_slice(r.raw()?) ?? "" }
+            else { "" }
+        }
+        _ => "",
+    }
+    out.push(.Done { act: id, ok: status == "completed", output })
+}
+
+/// The verb, target and hidden detail that stand for an item on one line. No verb: not shown.
+priv fn describe(kind: str, item: std.json.Cursor) -> (str, str, str) fails { std.json.Bad } {
+    match kind {
+        "commandExecution" => ("Run", bare(item.str_or("command", "")?), item.str_or("cwd", "")?),
+        "fileChange" => {
+            let (paths, diff) = changes(item)?
+            ("Edit", paths, diff)
+        }
+        "mcpToolCall" => {
+            let server = item.str_or("server", "")?
+            let tool = item.str_or("tool", "")?
+            let arguments = if item.opt_field("arguments")? is .Some(a) { std.text.from_utf8_slice(a.raw()?) ?? "" } else { "" }
+            ("$server: $tool", "", arguments)
+        }
+        "webSearch" => ("Look up", item.str_or("query", "")?, ""),
+        "imageView" => ("View", item.str_or("path", "")?, ""),
+        "collabAgentToolCall" => ("Helper", item.str_or("tool", "")?, item.str_or("prompt", "")?),
+        "contextCompaction" => ("Shorten", "the conversation, to make room", ""),
+        _ => ("", "", ""),
+    }
+}
+
+/// Codex wraps commands as `/bin/bash -lc '…'`, which says nothing to the reader.
+priv fn bare(command: str) -> str {
+    let at = command.find(" -lc ") ?? return command.clone()
+    if command[0..at].contains(" ") { return command.clone() }
+    let inner = command[at + 5..command.len()].trim()
+    let n = inner.len()
+    if n >= 2 && (inner.byte(0) == '\'' || inner.byte(0) == '"') && inner.byte(n - 1) == inner.byte(0) {
+        inner[1..n - 1].clone()
+    } else { inner }
+}
+
+priv fn changes(item: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let paths = ""
+    let diff = ""
+    if item.opt_field("changes")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(c) {
+            let path = c.str_or("path", "")?
+            if !paths.is_empty() { paths.push(", ") }
+            paths.push(path)
+            diff.push(path)
+            diff.push("\n")
+            diff.push(c.str_or("diff", "")?)
+            diff.push("\n")
+        }
+    }
+    (paths, diff)
+}
+
+priv fn read_request(method: str, move token: str, p: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let act = p.str_or("itemId", "")?
+    let reason = p.str_or("reason", "")?
+    match method {
+        "item/commandExecution/requestApproval" => out.push(.Asks { ask: .{
+            token, act, verb: "Run", target: bare(p.str_or("command", "")?), detail: reason, input: method.clone(),
+        } }),
+        "item/fileChange/requestApproval" => out.push(.Asks { ask: .{
+            token, act, verb: "Edit", target: p.str_or("grantRoot", "")?, detail: reason, input: method.clone(),
+        } }),
+        // Anything else would leave Codex waiting, so it is asked about too, and only ever refused.
+        _ => out.push(.Asks { ask: .{ token, act, verb: "", target: method.clone(), detail: reason, input: method.clone() } }),
+    }
+}
+
+priv fn read_usage(limits: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let allowances: Vec<capillary.event.Allowance> = []
+    let keys: [str; 2] = ["primary", "secondary"]
+    for key in keys {
+        if limits.opt_field(key)? is .Some(w) {
+            if w.kind()? != .Object { continue }
+            allowances.push(.{
+                name: window_name(w.u64_or("windowDurationMins", 0)?),
+                percent: w.u64_or("usedPercent", 0)?,
+                resets: w.u64_or("resetsAt", 0)?,
+            })
+        }
+    }
+    if allowances.len() > 0 { out.push(.Usage { allowances }) }
+}
+
+priv fn window_name(minutes: u64) -> str {
+    if minutes == 10080 { "week" }
+    else if minutes == 0 { "plan" }
+    else if minutes % 1440 == 0 { "${minutes / 1440} days" }
+    else { "${minutes / 60} hours" }
+}
+
+priv fn read_end(turn: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let note = ""
+    let limit = false
+    if turn.opt_field("error")? is .Some(error) {
+        if error.kind()? == .Object {
+            note = error.str_or("message", "")?
+            limit = (error.str_or("codexErrorInfo", "") catch { _ => "" }) == "usageLimitExceeded"
+        }
+    }
+    let end: capillary.event.End = match turn.str_or("status", "")? {
+        "interrupted" => .Stopped,
+        "failed" => if limit { .LimitReached } else { .Failed },
+        _ => .Finished,
+    }
+    out.push(.TurnEnded { end, note })
+}
+
+/// Requests are numbered by the caller, and their answers come back as `Answered`.
+priv fn call(id: u64, method: str, params: str) -> str { "{\"id\":$id,\"method\":\"$method\",\"params\":$params}\n" }
+
+/// The first lines to send, in this order.
+pub fn hello(id: u64) -> str {
+    let first = call(id, "initialize", r#"{"clientInfo":{"name":"capillary","title":"Capillary","version":"0.1.0"},"capabilities":{"experimentalApi":true}}"#)
+    first.push("{\"method\":\"initialized\"}\n")
+    first
+}
+
+/// How to start or resume a conversation. Empty strings leave a choice to Codex itself.
+pub struct Start { cwd: str, sandbox: str = "read-only", approval: str = "on-request", model: str = "", resume: str = "", extra: str = "" }
+
+pub fn open(id: u64, s: Start) -> str {
+    let p = "{\"cwd\":${std.json.encode(s.cwd)},\"sandbox\":\"${s.sandbox}\",\"approvalPolicy\":\"${s.approval}\""
+    if !s.model.is_empty() { p.push(",\"model\":${std.json.encode(s.model)}") }
+    if !s.extra.is_empty() { p.push(",\"developerInstructions\":${std.json.encode(s.extra)}") }
+    if !s.resume.is_empty() { p.push(",\"excludeTurns\":true,\"threadId\":${std.json.encode(s.resume)}") }
+    p.push("}")
+    call(id, if s.resume.is_empty() { "thread/start" } else { "thread/resume" }, p)
+}
+
+priv fn input(text: str) -> str { "\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)},\"text_elements\":[]}]" }
+
+/// What this and later turns run on. Empty strings change nothing.
+pub struct Choice { model: str = "", effort: str = "" }
+
+pub fn say(id: u64, thread: str, text: str, c: Choice = Choice {}) -> str {
+    let p = "{\"threadId\":${std.json.encode(thread)},${input(text)}"
+    if !c.model.is_empty() { p.push(",\"model\":${std.json.encode(c.model)}") }
+    if !c.effort.is_empty() { p.push(",\"effort\":${std.json.encode(c.effort)}") }
+    p.push("}")
+    call(id, "turn/start", p)
+}
+
+pub fn steer(id: u64, thread: str, turn: str, text: str) -> str {
+    call(id, "turn/steer", "{\"threadId\":${std.json.encode(thread)},\"expectedTurnId\":${std.json.encode(turn)},${input(text)}}")
+}
+
+pub fn stop(id: u64, thread: str, turn: str) -> str {
+    call(id, "turn/interrupt", "{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(turn)}}")
+}
+
+pub fn usage(id: u64) -> str { call(id, "account/rateLimits/read", "{}") }
+
+pub fn models(id: u64) -> str { call(id, "model/list", "{}") }
+
+pub fn allow(ask: capillary.event.Ask, for_session: bool) -> str {
+    decide(ask, if for_session { "acceptForSession" } else { "accept" })
+}
+
+pub fn refuse(ask: capillary.event.Ask) -> str { decide(ask, "decline") }
+
+priv fn decide(ask: capillary.event.Ask, decision: str) -> str {
+    if ask.verb.is_empty() {
+        return "{\"id\":${ask.token},\"error\":{\"code\":-32601,\"message\":\"Capillary cannot do this.\"}}\n"
+    }
+    "{\"id\":${ask.token},\"result\":{\"decision\":\"$decision\"}}\n"
+}

@@ -1,0 +1,131 @@
+/// Runs the agents' programs. Each running program belongs to one worker thread, which alone reads
+/// from it and writes to it; everyone else talks to the worker through channels.
+namespace capillary.link
+
+/// How many programs can run at once: two for each of eight sessions.
+pub const LINES: u64 = 16
+
+/// A program to start. What it says is reported under `line`.
+pub struct Job { line: u64, program: str, args: Vec<str>, cwd: str, first: str }
+
+/// Something for a running program: a line to say to it, or the wish that it ends.
+pub enum Post { Say { text: str }, Hang }
+
+/// What a worker reports.
+@derive(Eq, Show)
+pub enum Word { Said { line: u64, text: str }, Ended { line: u64, note: str } }
+
+/// While a program is busy, the wait for its next words. A line to say waits at most this long.
+priv const BUSY_NS: u64 = 8_000_000
+/// While nothing happens, the wait for something to say. Words spoken unasked wait at most this long.
+priv const IDLE_NS: u64 = 150_000_000
+/// A program that has said nothing for this many busy waits in a row counts as idle.
+priv const QUIET: u64 = 60
+/// A line longer than this is not a message but a fault.
+priv const LONGEST: u64 = 64 * 1024 * 1024
+
+/// Takes jobs until `jobs` closes. `tell` must not block for long.
+pub fn work(jobs: std.sync.Channel<Job>, posts: Vec<std.sync.Channel<Post>>, words: std.sync.Channel<Word>, waker: terminal.Waker)
+    needs { std.sys.Process, terminal.TermWakeSys }
+{
+    while true {
+        let job = jobs.recv() catch { _ => return }
+        let line = job.line
+        let note = try { run(job, posts[line], words, waker)? } catch { std.sys.IoError { kind, .. } => trouble(job.program, kind) }
+        let _ = words.send(.Ended { line, note })
+        let _ = waker.wake()
+    }
+}
+
+priv fn trouble(program: str, kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "$program is not installed, or not on your PATH.",
+        .Denied | .NotPermitted => "$program could not be started: not allowed.",
+        _ => "The connection to $program was lost.",
+    }
+}
+
+/// Runs one program to its end. The result is empty when it was asked to end or ended well.
+priv fn run(job: Job, posts: std.sync.Channel<Post>, words: std.sync.Channel<Word>, waker: terminal.Waker) -> str
+    needs { std.sys.Process, terminal.TermWakeSys } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(job.program)
+    for a in job.args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, job.cwd)
+    let child = std.sys.spawn_io(cmd, .{ stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    let heard = std.bytes.Bytes.new()
+    let complaint = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    let quiet: u64 = 0
+    let hung = false
+    let lost = false
+    if !job.first.is_empty() { child.write_all(job.first) catch { _ => lost = true } }
+    while !lost {
+        let post = if quiet < QUIET { posts.try_recv().ok() } else { posts.recv_timeout(IDLE_NS).ok() }
+        if post is .Some(p) {
+            match p {
+                .Say { text } => {
+                    child.write_all(text) catch { _ => lost = true }
+                    quiet = 0
+                    continue
+                }
+                .Hang => {
+                    hung = true
+                    break
+                }
+            }
+        }
+        let wait = if quiet < QUIET { BUSY_NS } else { 0 }
+        let got = child.read_stdout_within(mut heard, wait) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                quiet = std.num.min(quiet + 1, QUIET)
+                continue
+            }
+            _ => 0
+        }
+        if got == 0 { break }
+        quiet = 0
+        if hand_over(job.line, mut heard, mut seen, words) { let _ = waker.wake() }
+        if heard.len() > LONGEST { break }
+    }
+    if hung {
+        child.close_stdin()
+        let _ = child.wait_within(1_500_000_000) catch { _ => .None }
+        child.abort()
+        return ""
+    }
+    let _ = child.read_stderr_within(mut complaint, 50_000_000) catch { _ => 0 }
+    let exit = child.wait_within(1_500_000_000) catch { _ => .None }
+    child.abort()
+    let well = match exit { .Some(.Code { code }) => code == 0, _ => false }
+    if well { return "" }
+    let said = complaint.to_str() ?? ""
+    let last = ""
+    for l in said.lines() { if !l.trim().is_empty() { last = l.trim() } }
+    if last.is_empty() { "${job.program} stopped unexpectedly." } else { "${job.program}: $last" }
+}
+
+/// Sends on every complete line in `heard` and keeps the rest. `seen` is how much of what is kept
+/// has already been searched, so a very long line is not read again for each piece of it.
+priv fn hand_over(line: u64, mut heard: std.bytes.Bytes, mut seen: u64, words: std.sync.Channel<Word>) -> bool {
+    let from: u64 = 0
+    let any = false
+    for i in seen..heard.len() {
+        if heard.view_of()[i] != '\n' { continue }
+        if i > from {
+            let text = std.text.from_utf8_slice(heard.view_of()[from..i]) ?? ""
+            if !text.is_empty() {
+                let _ = words.send(.Said { line, text })
+                any = true
+            }
+        }
+        from = i + 1
+    }
+    if from > 0 {
+        let rest = heard.view_of()[from..heard.len()].to_vec()
+        heard.clear()
+        heard.push_bytes(rest)
+    }
+    seen = heard.len()
+    any
+}
