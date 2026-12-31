@@ -19,7 +19,7 @@ priv fn session(jobs: Vec<Job>, say: Vec<str>, hang: bool) -> Vec<Word>
         }
         let ended: u64 = 0
         while ended < jobs.len() {
-            let word = words.recv() catch { _ => break }
+            let word = words.recv() catch { std.sync.ChannelClosed { .. } => break }
             if word is .Ended { .. } { ended += 1 }
             got.push(move word)
         }

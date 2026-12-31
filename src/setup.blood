@@ -21,7 +21,8 @@ pub enum Kind { Skill, Server, Words }
 @derive(Eq, Show)
 pub struct Item { kind: Kind, name: str, place: str, claude: bool, codex: bool, lent: bool = false, note: str = "" }
 
-pub struct Found { items: Vec<Item>, claude: Extra, codex: Extra }
+/// `troubles` tells what could not be read or lent.
+pub struct Found { items: Vec<Item>, claude: Extra, codex: Extra, troubles: Vec<str> = [] }
 
 /// Instructions longer than this are cut, so that they leave room to work.
 priv const MOST_WORDS: u64 = 32 * 1024
@@ -31,8 +32,8 @@ priv const MOST_WORDS: u64 = 32 * 1024
 pub fn gather(project: str, home: str, links: str, codex: bool) -> Found needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let found: Found = .{ items: [], claude: Extra {}, codex: Extra {} }
     skills(project, home, links, mut found)
-    let ours = claude_servers(project, home)
-    let theirs: Vec<Server> = if codex { codex_servers(project) } else { [] }
+    let ours = claude_servers(project, home, mut found.troubles)
+    let theirs: Vec<Server> = if codex { codex_servers(project, mut found.troubles) } else { [] }
     share_servers(ours, theirs, mut found)
     words(project, home, mut found)
     found
@@ -57,7 +58,7 @@ priv fn has(list: Vec<Skill>, name: str) -> bool {
 }
 
 /// The folders of the plugins that are switched on in Claude Code.
-priv fn plugin_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn plugin_folders(home: str, mut troubles: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let on = read(std.path.join(home, ".claude/settings.json"))
     let all = read(std.path.join(home, ".claude/plugins/installed_plugins.json"))
@@ -77,7 +78,7 @@ priv fn plugin_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
                 }
             }
         }
-    } catch { std.json.Bad { .. } => {} }
+    } catch { std.json.Bad { .. } => troubles.push("Claude Code's list of plugins cannot be read, so their skills are not lent.") }
     out
 }
 
@@ -86,7 +87,7 @@ priv fn skills(project: str, home: str, links: str, mut found: Found) needs { st
     let theirs: Vec<Skill> = []
     skills_in(std.path.join(project, ".claude/skills"), mut ours)
     skills_in(std.path.join(home, ".claude/skills"), mut ours)
-    for p in plugin_folders(home) { skills_in(std.path.join(p, "skills"), mut ours) }
+    for p in plugin_folders(home, mut found.troubles) { skills_in(std.path.join(p, "skills"), mut ours) }
     for d in [".agents/skills", ".codex/skills"] {
         skills_in(std.path.join(project, d), mut theirs)
         skills_in(std.path.join(home, d), mut theirs)
@@ -103,30 +104,38 @@ priv fn skills(project: str, home: str, links: str, mut found: Found) needs { st
         for_claude.push(.{ name: s.name.clone(), path: s.path.clone() })
         found.items.push(.{ kind: .Skill, name: s.name.clone(), place: s.path.clone(), claude: false, codex: true, lent: true })
     }
-    found.codex.skills = link_all(std.path.join(links, "codex"), "", for_codex)
-    found.claude.skills = link_all(std.path.join(links, "claude"), "skills", for_claude)
+    found.codex.skills = link_all(std.path.join(links, "codex"), "", for_codex, mut found.troubles)
+    found.claude.skills = link_all(std.path.join(links, "claude"), "skills", for_claude, mut found.troubles)
     if !found.claude.skills.is_empty() {
         // Claude Code takes skills for one session as a plugin.
         let about = std.path.join(found.claude.skills, ".claude-plugin")
-        std.sys.Fs.make_dir_all(about) catch { std.sys.IoError { .. } => {} }
         let text = r#"{"name":"codex-skills","version":"0.1.0","description":"Skills set up for Codex, lent by Capillary"}"#
-        std.sys.write_text(std.path.join(about, "plugin.json"), text) catch { std.sys.IoError { .. } => { found.claude.skills = "" } }
+        try {
+            std.sys.Fs.make_dir_all(about)?
+            std.sys.write_text(std.path.join(about, "plugin.json"), text)?
+        } catch { std.sys.IoError { path, .. } => {
+            found.claude.skills = ""
+            found.troubles.push("Codex's skills are not lent: $path cannot be written.")
+        } }
     }
 }
 
 /// Fills `dir`/`inside` with links to `list` and nothing else. Returns `dir`, or empty when there is nothing to link.
-priv fn link_all(dir: str, inside: str, list: Vec<Skill>) -> str needs { std.sys.Fs } {
+priv fn link_all(dir: str, inside: str, list: Vec<Skill>, mut troubles: Vec<str>) -> str needs { std.sys.Fs } {
     let at = if inside.is_empty() { dir.clone() } else { std.path.join(dir, inside) }
     // Only links are taken away, one by one, so that nothing they point to can be touched.
     let old = std.sys.Fs.list(at) catch { std.sys.IoError { .. } => [] }
     for f in old {
         let path = std.path.join(at, f.name)
         let is_link = try { let _ = std.sys.Fs.read_link(path)?; true } catch { std.sys.IoError { .. } => false }
-        if is_link { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
+        if is_link { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => troubles.push("An old link is left: $path") } }
     }
     if list.len() == 0 { return "" }
-    std.sys.Fs.make_dir_all(at) catch { std.sys.IoError { .. } => return "" }
-    for s in list { std.sys.Fs.symlink(s.path, std.path.join(at, s.name)) catch { std.sys.IoError { .. } => {} } }
+    std.sys.Fs.make_dir_all(at) catch { std.sys.IoError { .. } => {
+        troubles.push("Skills are not lent: $at cannot be made.")
+        return ""
+    } }
+    for s in list { std.sys.Fs.symlink(s.path, std.path.join(at, s.name)) catch { std.sys.IoError { .. } => troubles.push("The skill ${s.name} is not lent: it cannot be linked.") } }
     dir.clone()
 }
 
@@ -145,11 +154,15 @@ struct Server {
 }
 
 priv fn read(path: str) -> str needs { std.sys.Fs } {
-    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !there { return "" }
+    // Odd bytes in someone else's file are no reason to leave it out.
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+    std.text.from_utf8_lossy(bytes)
 }
 
 /// Claude Code's servers: the user's, this project's own, and those of `.mcp.json` the user has agreed to.
-priv fn claude_servers(project: str, home: str) -> Vec<Server> needs { std.sys.Env, std.sys.Fs } {
+priv fn claude_servers(project: str, home: str, mut troubles: Vec<str>) -> Vec<Server> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<Server> = []
     let agreed: Vec<str> = []
     let all_agreed = false
@@ -168,7 +181,7 @@ priv fn claude_servers(project: str, home: str) -> Vec<Server> needs { std.sys.E
                 }
             }
             if top.opt_field("mcpServers")? is .Some(list) { read_servers(list, "Claude Code", mut out)? }
-        } catch { std.json.Bad { .. } => {} }
+        } catch { std.json.Bad { .. } => troubles.push("~/.claude.json cannot be read, so its servers are not lent.") }
     }
     let settings = read(std.path.join(home, ".claude/settings.json"))
     if !settings.is_empty() {
@@ -181,7 +194,7 @@ priv fn claude_servers(project: str, home: str) -> Vec<Server> needs { std.sys.E
         let more: Vec<Server> = []
         try {
             if std.json.Cursor.new(bytes.view_of()).opt_field("mcpServers")? is .Some(list) { read_servers(list, ".mcp.json", mut more)? }
-        } catch { std.json.Bad { .. } => {} }
+        } catch { std.json.Bad { .. } => troubles.push("This project's .mcp.json cannot be read, so its servers are not lent.") }
         for s in move more {
             // Files that came with the project do not get to start programs by themselves.
             if !all_agreed && !agreed.contains(s.name) { s.note = "not agreed to in Claude Code" }
@@ -248,13 +261,16 @@ fn expand(text: str) -> str needs { std.sys.Env } {
 }
 
 /// Codex tells its servers itself, so its own file format need not be known here.
-priv fn codex_servers(project: str) -> Vec<Server> needs { std.sys.Env, std.sys.Process } {
+priv fn codex_servers(project: str, mut troubles: Vec<str>) -> Vec<Server> needs { std.sys.Env, std.sys.Process } {
     let cmd = std.sys.command("codex")
     for a in ["mcp", "list", "--json"] { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, project)
     std.sys.timeout(mut cmd, 3_000_000_000)
     let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
-    read_codex_servers(out.stdout) catch { std.json.Bad { .. } => [] }
+    read_codex_servers(out.stdout) catch { std.json.Bad { .. } => {
+        troubles.push("Codex did not say which servers it has, so they are not lent.")
+        []
+    } }
 }
 
 fn read_codex_servers(text: str) -> Vec<Server> needs { std.sys.Env } fails { std.json.Bad } {
@@ -264,7 +280,7 @@ fn read_codex_servers(text: str) -> Vec<Server> needs { std.sys.Env } fails { st
     while list.next_elem()? is .Some(x) {
         if !x.bool_or("enabled", true)? { continue }
         let t = x.field("transport")?
-        let s: Server = .{ name: x.str_or("name", "")?, place: "Codex", command: t.str_or("command", "") catch { std.json.Bad { .. } => "" }, url: t.str_or("url", "") catch { std.json.Bad { .. } => "" } }
+        let s: Server = .{ name: x.str_or("name", "")?, place: "Codex", command: capillary.json.text(t, "command")?, url: capillary.json.text(t, "url")? }
         if t.opt_field("args")? is .Some(found) {
             let args = found
             if args.kind()? == .Array { while args.next_elem()? is .Some(a) { s.args.push(a.as_str()?) } }
@@ -273,7 +289,7 @@ fn read_codex_servers(text: str) -> Vec<Server> needs { std.sys.Env } fails { st
         s.headers = pairs(t, "http_headers")?
         // These two name variables that hold the value.
         for p in pairs(t, "env_http_headers")? { if std.sys.Env.var(p.1) is .Some(v) { s.headers.push((p.0.clone(), v)) } }
-        let bearer = t.str_or("bearer_token_env_var", "") catch { std.json.Bad { .. } => "" }
+        let bearer = capillary.json.text(t, "bearer_token_env_var")?
         if !bearer.is_empty() { if std.sys.Env.var(bearer) is .Some(v) { s.headers.push(("Authorization", "Bearer $v")) } }
         out.push(s)
     }

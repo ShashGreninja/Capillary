@@ -71,11 +71,25 @@ test "looking back stays in place while words arrive" {
 test "tiny windows do not break it" {
     let t = task()
     t.questions.push(.{ side: .Codex, ask: .{ token: "1", act: "a", verb: "Edit", target: "" } })
+    let choices = task()
+    choices.questions.push(.{ side: .Claude, ask: .{ token: "1", act: "a", verb: "Question", target: "", queries: [.{ id: "q", text: "Which?", options: [("A", "one"), ("B", "two")], many: true }] } })
     for size in [(1u16, 1u16), (5, 3), (12, 6), (30, 8), (300, 90)] {
+        let rows = size.1.to_u64()
         let s = Screen.new()
-        let _ = shown(mut s, t, true, size.0, size.1)
+        assert shown(mut s, t, true, size.0, size.1).lines().len() <= rows
+        assert shown(mut s, choices, true, size.0, size.1).lines().len() <= rows
+        assert shown(mut s, t, false, size.0, size.1).lines().len() <= rows
         s.help = true
-        let _ = shown(mut s, t, false, size.0, size.1)
+        assert shown(mut s, t, true, size.0, size.1).lines().len() <= rows
+        s.help = false
+        s.reader = .Some(.{ title: "T", lines: capillary.sheets.setup(t, 0, 20) })
+        assert shown(mut s, t, true, size.0, size.1).lines().len() <= rows
+        s.reader = .None
+        s.undo = .Some(.{ back: true, at: 0, title: "x", now: "", to: "", files: ["a", "b"], clash: ["b"] })
+        assert shown(mut s, t, true, size.0, size.1).lines().len() <= rows
+        s.undo = .None
+        s.list = .Some(.{ prompt: "p", rows: [.{ source: .Here, title: "one", detail: "two", mark: " " }] })
+        assert shown(mut s, t, true, size.0, size.1).lines().len() <= rows
     }
 }
 
@@ -102,4 +116,15 @@ test "a command is found by its name before its description" {
     ] }
     l.query.set_text("comp")
     assert l.found() == [2, 1, 0]
+}
+
+test "a question shows what would change, also for Codex" {
+    let t = task()
+    t.talk.add(.{ kind: .Deed, side: .Codex, act: .{ id: "f1", verb: "Edit", target: "a.txt", detail: "a.txt\n-old line\n+new line\n" }, state: .Going })
+    t.questions.push(.{ side: .Codex, ask: .{ token: "1", act: "f1", verb: "Edit", target: "" } })
+    let s = Screen.new()
+    let text = shown(mut s, t, true, 80, 24)
+    assert text.contains("-old line")
+    assert text.contains("+new line")
+    assert text.contains("type why not")
 }

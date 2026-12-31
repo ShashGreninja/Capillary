@@ -46,7 +46,7 @@ pub fn Reader.scroll(mut r: Reader, lines: i64) {
 pub fn Screen.reading_width(s: Screen) -> u64 { std.num.max(s.sheet.width, 24) - 4 }
 
 /// Something to choose from. `prompt` stands where the search is typed.
-pub struct List { prompt: str, rows: Vec<Row>, query: tui.TextInputState = tui.TextInputState.single_line(), at: u64 = 0 }
+pub struct List { prompt: str, rows: Vec<Row>, query: tui.TextInputState = tui.TextInputState.single_line(), at: u64 = 0, foot: str = "Enter  choose     Esc  back", sure: bool = false }
 
 @derive(Eq, Show)
 pub enum Source {
@@ -286,7 +286,7 @@ priv fn undo(u: Undo, cols: u64, rows: u64, c: capillary.theme.Theme, mut v: tui
         v.spacer(.Fill, .Fixed(1))
         for i in 0..std.num.min(u.files.len(), room) {
             let since = u.clash.contains(u.files[i])
-            let name = ui.tokens.fit(capillary.page.clean(u.files[i]), inner - 18, .Left)
+            let name = ui.tokens.fit(capillary.page.clean(u.files[i]), if since { std.num.max(inner, 24) - 18 } else { inner }, .Left)
             v.text(if since { "$name  changed since" } else { name }, foreground: if since { c.pulse } else { c.text }, background: c.raised)
         }
         if u.files.len() > room { v.text("and ${u.files.len() - room} more", foreground: c.quiet, background: c.raised) }
@@ -326,7 +326,7 @@ priv fn list(l: List, cols: u64, rows: u64, c: capillary.theme.Theme, mut v: tui
             }
         }
         v.spacer(.Fill, .Fixed(1))
-        v.text("Enter  choose     Esc  back", foreground: c.quiet, background: c.raised)
+        v.text(l.foot, foreground: c.quiet, background: c.raised)
     }
 }
 

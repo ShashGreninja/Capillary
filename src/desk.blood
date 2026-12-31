@@ -154,6 +154,8 @@ fn look_up(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     a.tasks[a.at].claude.extra = found.claude
     a.tasks[a.at].codex.extra = found.codex
     a.tasks[a.at].items = found.items
+    a.tasks[a.at].troubles = found.troubles
+    if a.tasks[a.at].troubles.len() > 0 { a.screen.hint = "Not everything could be shared; F5 says why" }
 }
 
 fn open_setup(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -195,7 +197,7 @@ fn open_list(mut a: App) needs { std.sys.Env, std.sys.Fs } {
     for c in capillary.store.cards() {
         if !open.contains(c.id) { rows.push(.{ source: .Saved { id: c.id.clone() }, title: c.title.clone(), detail: c.folder.clone(), mark: " " }) }
     }
-    a.screen.list = .Some(.{ prompt: "Type to search your tasks", rows })
+    a.screen.list = .Some(.{ prompt: "Type to search your tasks", rows, foot: "Enter  choose     Del  delete a saved task     Esc  back" })
 }
 
 /// Offers what the active agent can run on. Its program must run to say so, which costs nothing.
@@ -246,10 +248,15 @@ fn open_files(mut a: App) needs { std.sys.Process } {
     for x in ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"] { std.sys.arg(mut cmd, x) }
     std.sys.in_dir(mut cmd, a.tasks[a.at].folder)
     std.sys.timeout(mut cmd, 3_000_000_000)
-    let out = std.sys.Process.run(cmd) catch { _ => {
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => {
         let _ = a.screen.input.insert("@")
         return
     } }
+    if out.stdout.is_empty() {
+        // No repository, or nothing in it: the letter is just a letter.
+        let _ = a.screen.input.insert("@")
+        return
+    }
     let rows: Vec<capillary.screen.Row> = []
     for f in out.stdout.split("\u{0}") {
         if !f.is_empty() { rows.push(.{ source: .Words { text: "@$f " }, title: f.clone(), detail: "", mark: " " }) }
@@ -279,7 +286,7 @@ fn choose(mut a: App, source: capillary.screen.Source, mut orders: Vec<capillary
                     a.screen.hint = "All $SLOTS places are in use; stop a task first"
                     return
                 }
-                let t = capillary.store.open(c, slot) catch { _ => {
+                let t = capillary.store.open(c, slot) catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => {
                     a.screen.hint = "That task's file cannot be read"
                     return
                 } }
@@ -298,6 +305,34 @@ fn choose(mut a: App, source: capillary.screen.Source, mut orders: Vec<capillary
             }
         }
     }
+}
+
+/// Deletes the saved task the list stands on, when asked twice. Returns the list to go on with.
+fn delete_saved(mut a: App, move l: capillary.screen.List) -> capillary.screen.List needs { std.sys.Env, std.sys.Fs } {
+    let found = l.found()
+    if l.at >= found.len() { return l }
+    let row = found[l.at]
+    let .Saved { id } = l.rows[row].source.clone() else { return l }
+    for c in capillary.store.cards() {
+        if c.id == id && c.tree is .Some(_) {
+            l.foot = "This task has a copy of its project. Open it and finish that with Ctrl+G first"
+            return l
+        }
+    }
+    if !l.sure {
+        l.sure = true
+        l.foot = "Del again  delete the conversation and its undo pictures for good     Esc  back"
+        return l
+    }
+    l.sure = false
+    l.foot = "Deleted. The project itself was not touched"
+    capillary.store.forget(id) catch { std.sys.IoError { path, .. } => {
+        l.foot = "Could not delete $path"
+        return l
+    } }
+    let _ = l.rows.remove(row) catch { std.NotFound { .. } => return l }
+    l.at = std.num.min(l.at, std.num.max(l.found().len(), 1) - 1)
+    l
 }
 
 /// Works out what undoing the last turn would change, and asks. `back` is false for doing it again.
@@ -360,13 +395,13 @@ fn changes(folder: str) -> str needs { std.sys.Process } {
     for a in ["--no-optional-locks", "diff", "HEAD", "--no-color", "--no-ext-diff", "--stat", "--patch"] { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, folder)
     std.sys.timeout(mut cmd, 3_000_000_000)
-    let out = std.sys.Process.run(cmd) catch { _ => return "" }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
     // git's comparison leaves out files it was never told of.
     let more = std.sys.command("git")
     for a in ["ls-files", "--others", "--exclude-standard"] { std.sys.arg(mut more, a) }
     std.sys.in_dir(mut more, folder)
     std.sys.timeout(mut more, 3_000_000_000)
-    let fresh = std.sys.Process.run(more) catch { _ => return out.stdout }
+    let fresh = std.sys.Process.run_status(more) catch { std.sys.IoError { .. } => return out.stdout }
     if fresh.stdout.trim().is_empty() { return out.stdout }
     "New files:\n${capillary.talk.shorten(fresh.stdout, 4000)}\n${out.stdout}"
 }

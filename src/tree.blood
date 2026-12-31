@@ -52,8 +52,9 @@ pub fn apply(t: Tree) needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
     std.sys.write_text(file, text) catch { std.sys.IoError { .. } => fail .Failed { why: "the patch could not be written" } }
     // git checks every file before it changes the first one.
     let result = try { let _ = git(top, ["apply", "--whitespace=nowarn", file.clone()])?; "" } catch { Trouble.Failed { why } => why.clone() }
-    std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => {} }
-    if !result.is_empty() { fail .Failed { why: result } }
+    // The patch is of no more use, whether it went in or not. A file that stays behind harms nothing.
+    let gone = try { std.sys.Fs.remove(file)?; true } catch { std.sys.IoError { .. } => false }
+    if !result.is_empty() { fail .Failed { why: if gone { result } else { "$result\n($file is left over)" } } }
 }
 
 /// Removes the copy, with everything in it.

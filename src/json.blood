@@ -1,0 +1,9 @@
+/// One small addition to `std.json`, for fields that other programs may leave out or fill otherwise.
+namespace capillary.json
+
+/// The text in the field `key`, or empty when it is missing or no text.
+pub fn text(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let found = c.opt_field(key)?
+    let .Some(v) = found else { return "" }
+    if v.kind()? == .Str { v.as_str()? } else { "" }
+}

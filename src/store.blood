@@ -18,7 +18,7 @@ priv fn ready() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError
 
 /// Whether the user has said that agents may work in `project`, or in a folder around it.
 pub fn is_trusted(project: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let list = std.sys.Fs.read_text(std.path.join(folder(), "trusted")) catch { _ => return false }
+    let list = std.sys.Fs.read_text(std.path.join(folder(), "trusted")) catch { std.sys.IoError { .. } => return false, std.Malformed { .. } => return false }
     for l in list.lines() {
         if !l.is_empty() && (l == project || project.starts_with(if l == "/" { "/" } else { "$l/" })) { return true }
     }
@@ -27,7 +27,8 @@ pub fn is_trusted(project: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 
 pub fn trust(project: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(ready()?, "trusted")
-    let list = std.sys.Fs.read_text(path) catch { _ => "" }
+    // Reading must work if the file is there: writing it anew would lose what it held.
+    let list = if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
     list.push("$project\n")
     std.sys.Fs.write_atomic(path, std.bytes.of_str(list))?
 }
@@ -66,7 +67,7 @@ pub fn card(t: capillary.task.Task, now: u64) -> Card {
 /// A name for a new task's files: when it began, and enough chance that two never share it.
 pub fn fresh_id() -> str needs { std.sys.Clock, std.sys.Random } {
     let ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
-    let chance = std.sys.Random.bytes(4) catch { _ => Vec.filled<u8>(4, 0) }
+    let chance = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => Vec.filled<u8>(4, 0) }
     "$ms-${std.enc.hex_str(chance)}"
 }
 
@@ -99,15 +100,29 @@ pub fn save(t: capillary.task.Task) needs { std.sys.Env, std.sys.Fs, std.sys.Clo
 pub fn cards() -> Vec<Card> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<Card> = []
     let dir = std.path.join(folder(), "tasks")
-    let files = std.sys.Fs.list(dir) catch { _ => return out }
+    let files = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
     for f in files {
         if !f.name.ends_with(".card") { continue }
-        let text = std.sys.Fs.read_text(std.path.join(dir, f.name)) catch { _ => continue }
-        let c = std.json.decode<Card>(text) catch { _ => continue }
+        let text = std.sys.Fs.read_text(std.path.join(dir, f.name)) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let c = std.json.decode<Card>(text) catch { std.json.Bad { .. } => continue }
         if is_id(c.id) { out.push(c) }
     }
     out.sort_by { a, b => b.changed.cmp(a.changed) }
     out
+}
+
+/// Deletes everything kept for a task that is not open. The project itself is not touched.
+pub fn forget(id: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if !is_id(id) { return }
+    let base = folder()
+    for f in ["tasks/$id.card", "tasks/$id.talk"] {
+        let path = std.path.join(base, f)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+    for d in ["shots/$id", "links/$id"] {
+        let path = std.path.join(base, d)
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    }
 }
 
 /// Brings a saved task back into `slot`.

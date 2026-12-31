@@ -71,3 +71,47 @@ test "trust covers a folder and what is in it, not its neighbours" {
         }
     }
 }
+
+test "trusting one more folder keeps the others" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let home = tmp.path().clone()
+        defer tmp.close()?
+        provide { std.sys.Env.Overlay(move std.sys.EnvPatch.new().set("XDG_DATA_HOME", home)?) } {
+            trust("/one")?
+            trust("/two")?
+            assert is_trusted("/one")
+            assert is_trusted("/two")
+            // A list that cannot be read is not written over.
+            std.sys.Fs.remove(std.path.join(folder(), "trusted"))?
+            std.sys.Fs.make_dir_all(std.path.join(folder(), "trusted"))?
+            let failed = try { trust("/three")?; false } catch { std.sys.IoError { .. } => true }
+            assert failed
+        }
+    }
+}
+
+test "a forgotten task takes its files along, but nothing they point to" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let home = tmp.path().clone()
+        defer tmp.close()?
+        provide { std.sys.Env.Overlay(move std.sys.EnvPatch.new().set("XDG_DATA_HOME", home)?) } {
+            let skill = std.path.join(home, "skill")
+            std.sys.Fs.make_dir_all(skill)?
+            std.sys.write_text(std.path.join(skill, "SKILL.md"), "keep")?
+            let t = capillary.task.Task.new(0, "/w")
+            t.id = "12-ab"
+            t.talk.add(capillary.talk.you("hello"))
+            save(t)?
+            std.sys.Fs.make_dir_all(std.path.join(links("12-ab"), "codex"))?
+            std.sys.Fs.symlink(skill, std.path.join(links("12-ab"), "codex/skill"))?
+            assert cards().len() == 1
+            forget("12-ab")?
+            assert cards().len() == 0
+            assert !std.sys.Fs.exists(links("12-ab"))?
+            assert std.sys.Fs.read_text(std.path.join(skill, "SKILL.md"))? == "keep"
+            forget("../../x")?
+        }
+    }
+}

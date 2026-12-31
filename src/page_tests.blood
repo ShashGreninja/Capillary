@@ -1,5 +1,11 @@
 namespace capillary.page
 
+priv fn Line.plain(l: Line) -> str {
+    let s = ""
+    for r in l.runs { s.push(r.text) }
+    s
+}
+
 priv fn shown(src: str, width: u64) -> str {
     let out: Vec<Line> = []
     markdown(src, width, mut out)

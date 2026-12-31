@@ -33,7 +33,7 @@ pub fn work(line: u64, posts: std.sync.Channel<Post>, words: std.sync.Channel<Wo
     needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys }
 {
     while true {
-        match posts.recv() catch { _ => return } {
+        match posts.recv() catch { std.sync.ChannelClosed { .. } => return } {
             .Start { job } => {
                 let note = try { run(line, job, posts, words, waker)? } catch { std.sys.IoError { kind, .. } => trouble(job.program, kind) }
                 let _ = words.send(.Ended { line, run: job.run, note })
@@ -67,11 +67,11 @@ pub fn tick(starts: std.sync.Channel<bool>, busy: std.sync.Atomic<bool>, words: 
     needs { std.tasks.Tasks, terminal.TermWakeSys }
 {
     while true {
-        let _ = starts.recv() catch { _ => return }
+        let _ = starts.recv() catch { std.sync.ChannelClosed { .. } => return }
         while busy.load(.Relaxed) {
             let _ = words.send(.Tick)
             let _ = waker.wake()
-            std.tasks.sleep(std.time.millis(90)) catch { _ => return }
+            std.tasks.sleep(std.time.millis(90)) catch { std.tasks.Cancelled { .. } => return }
         }
     }
 }
@@ -90,13 +90,13 @@ priv fn run(line: u64, job: Job, posts: std.sync.Channel<Post>, words: std.sync.
     let quiet: u64 = 0
     let hung = false
     let lost = false
-    if !job.first.is_empty() { child.write_all(job.first) catch { _ => lost = true } }
+    if !job.first.is_empty() { child.write_all(job.first) catch { std.sys.IoError { .. } => lost = true } }
     while !lost {
         let post = if quiet < QUIET { posts.try_recv().ok() } else { posts.recv_timeout(IDLE_NS).ok() }
         if post is .Some(p) {
             match p {
                 .Say { text } => {
-                    child.write_all(text) catch { _ => lost = true }
+                    child.write_all(text) catch { std.sys.IoError { .. } => lost = true }
                     quiet = 0
                     continue
                 }
@@ -119,7 +119,7 @@ priv fn run(line: u64, job: Job, posts: std.sync.Channel<Post>, words: std.sync.
                 quiet = std.num.min(quiet + 1, QUIET)
                 continue
             }
-            _ => 0
+            std.sys.IoError { .. } => 0
         }
         if got == 0 { break }
         quiet = 0
@@ -128,12 +128,12 @@ priv fn run(line: u64, job: Job, posts: std.sync.Channel<Post>, words: std.sync.
     }
     if hung {
         child.close_stdin()
-        let _ = child.wait_within(1_500_000_000) catch { _ => .None }
+        let _ = child.wait_within(1_500_000_000) catch { std.sys.IoError { .. } => .None }
         child.abort()
         return ""
     }
-    let _ = child.read_stderr_within(mut complaint, 50_000_000) catch { _ => 0 }
-    let exit = child.wait_within(1_500_000_000) catch { _ => .None }
+    let _ = child.read_stderr_within(mut complaint, 50_000_000) catch { std.sys.IoError { .. } => 0 }
+    let exit = child.wait_within(1_500_000_000) catch { std.sys.IoError { .. } => .None }
     child.abort()
     let well = match exit { .Some(.Code { code }) => code == 0, _ => false }
     if well { return "" }

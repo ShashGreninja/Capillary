@@ -6,7 +6,7 @@ namespace capillary.claude
 pub fn read(line: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
     let bytes = std.bytes.of_str(line)
     let m = std.json.Cursor.new(bytes.view_of())
-    let within = m.str_or("parent_tool_use_id", "") catch { _ => "" }
+    let within = capillary.json.text(m, "parent_tool_use_id")?
     match m.str_or("type", "")? {
         "system" => read_system(m, mut out)?,
         "stream_event" => read_piece(m.field("event")?, within, mut out)?,
@@ -27,7 +27,7 @@ priv fn read_system(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fai
             out.push(.Ready { session: m.str_or("session_id", "")?, model: m.str_or("model", "")? })
             out.push(.TurnStarted { id: "" })
         }
-        "task_started" => out.push(.Helper { id: m.str_or("task_id", "")?, act: m.str_or("tool_use_id", "") catch { _ => "" } }),
+        "task_started" => out.push(.Helper { id: m.str_or("task_id", "")?, act: capillary.json.text(m, "tool_use_id")? }),
         "task_notification" => out.push(.HelperEnded { id: m.str_or("task_id", "")? }),
         _ => {}
     }
@@ -143,7 +143,7 @@ priv fn read_call(token: str, message: std.json.Cursor, mut out: Vec<capillary.e
         }
         "tools/call" => {
             let p = message.field("params")?
-            let act = if p.opt_field("_meta")? is .Some(meta) { meta.str_or("claudecode/toolUseId", "") catch { _ => "" } } else { "" }
+            let act = if p.opt_field("_meta")? is .Some(meta) { capillary.json.text(meta, "claudecode/toolUseId")? } else { "" }
             out.push(.Called { token: token.clone(), call, act, task: p.field("arguments")?.str_or("task", "")? })
         }
         _ => out.push(.Owed { line: result(token, call, "{}") }),
@@ -192,7 +192,7 @@ priv fn window_name(key: str) -> str {
 }
 
 priv fn read_end(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
-    let note = m.str_or("result", "") catch { _ => "" }
+    let note = capillary.json.text(m, "result")?
     let failed = m.bool_or("is_error", false)?
     let end: capillary.event.End = if m.str_or("subtype", "")? == "error_during_execution" && note.is_empty() { .Stopped }
         else if failed && is_limit(note) { .LimitReached }

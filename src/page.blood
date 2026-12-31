@@ -15,12 +15,6 @@ pub struct Run { text: str, look: Look }
 @derive(Eq, Show)
 pub struct Line { runs: Vec<Run> }
 
-pub fn Line.plain(l: Line) -> str {
-    let s = ""
-    for r in l.runs { s.push(r.text) }
-    s
-}
-
 /// Text still to be broken into lines, with the looks of its parts. `ends[i]` is where part `i` stops.
 priv struct Flow { text: str, ends: Vec<u64>, looks: Vec<Look> }
 

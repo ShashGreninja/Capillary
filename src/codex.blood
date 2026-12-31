@@ -11,7 +11,7 @@ pub fn read(line: str, session: str, mut out: Vec<capillary.event.Event>) fails 
     if method.is_empty() { return read_answer(m, mut out)? }
     let p = m.field("params")?
     if m.opt_field("id")? is .Some(id) { return read_request(method, move text_of(id)?, p, mut out)? }
-    let thread = p.str_or("threadId", "") catch { _ => "" }
+    let thread = capillary.json.text(p, "threadId")?
     let within = if thread == session || session.is_empty() { "" } else { thread }
     if !within.is_empty() {
         match method {
@@ -56,7 +56,7 @@ priv fn read_answer(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fai
     } else if m.opt_field("result")? is .Some(result) {
         if result.kind()? == .Object {
             if result.opt_field("thread")? is .Some(thread) {
-                out.push(.Ready { session: thread.str_or("id", "")?, model: result.str_or("model", "") catch { _ => "" } })
+                out.push(.Ready { session: thread.str_or("id", "")?, model: capillary.json.text(result, "model")? })
             }
             if result.opt_field("rateLimits")? is .Some(limits) { read_usage(limits, mut out)? }
         }
@@ -89,7 +89,7 @@ priv fn read_item(item: std.json.Cursor, within: str, ended: bool, mut out: Vec<
         out.push(.Began { act: .{ id, within: within.clone(), verb, target, detail } })
         return
     }
-    let status = item.str_or("status", "completed") catch { _ => "completed" }
+    let status = capillary.json.text(item, "status")?
     let output = match kind {
         "commandExecution" => item.str_or("aggregatedOutput", "")?,
         "fileChange" => changes(item)?.1,
@@ -110,7 +110,7 @@ priv fn read_item(item: std.json.Cursor, within: str, ended: bool, mut out: Vec<
     }
     // Some deeds only come when they are over.
     out.push(.Began { act: .{ id: id.clone(), within: within.clone(), verb, target, detail } })
-    out.push(.Done { act: id, ok: status == "completed", output })
+    out.push(.Done { act: id, ok: status.is_empty() || status == "completed", output })
 }
 
 /// The verb, target and hidden detail that stand for an item on one line. No verb: not shown.
@@ -129,10 +129,20 @@ priv fn describe(kind: str, item: std.json.Cursor) -> (str, str, str) fails { st
         }
         "webSearch" => ("Look up", item.str_or("query", "")?, ""),
         "imageView" => ("View", item.str_or("path", "")?, ""),
-        "collabAgentToolCall" => ("Helper", item.str_or("tool", "")?, item.str_or("prompt", "")?),
+        "collabAgentToolCall" => {
+            let prompt = capillary.json.text(item, "prompt")?
+            match item.str_or("tool", "")? {
+                "spawnAgent" => ("Helper", prompt, ""),
+                "sendInput" | "sendMessage" | "followupTask" => ("Tell helper", prompt, ""),
+                "wait" => ("Wait", "for helpers", ""),
+                "closeAgent" | "interruptAgent" => ("End helper", "", ""),
+                "resumeAgent" => ("Wake helper", "", ""),
+                _ => ("", "", ""),
+            }
+        }
         "subAgentActivity" => if item.str_or("kind", "")? == "started" { ("Helper", item.str_or("agentPath", "")?, "") } else { ("", "", "") },
         "dynamicToolCall" => {
-            let task = if item.opt_field("arguments")? is .Some(a) { a.str_or("task", "") catch { _ => "" } } else { "" }
+            let task = if item.opt_field("arguments")? is .Some(a) { capillary.json.text(a, "task")? } else { "" }
             (if item.str_or("tool", "")? == "ask_claude" { "Ask Claude" } else { item.str_or("tool", "")? }, task, "")
         }
         "contextCompaction" => ("Shorten", "the conversation, to make room", ""),
@@ -179,7 +189,7 @@ priv fn read_request(method: str, move token: str, p: std.json.Cursor, mut out: 
         "item/fileChange/requestApproval" => out.push(.Asks { ask: .{
             token, act, verb: "Edit", target: p.str_or("grantRoot", "")?, detail: reason, input: method.clone(),
         } }),
-        "item/tool/call" => out.push(.Called { token, call: "", act: p.str_or("callId", "")?, task: if p.opt_field("arguments")? is .Some(a) { a.str_or("task", "") catch { _ => "" } } else { "" } }),
+        "item/tool/call" => out.push(.Called { token, call: "", act: p.str_or("callId", "")?, task: if p.opt_field("arguments")? is .Some(a) { capillary.json.text(a, "task")? } else { "" } }),
         "item/tool/requestUserInput" => {
             let queries: Vec<capillary.event.Query> = []
             // Without anything to choose it is refused like the unknown ones: an error here would leave Codex waiting.
@@ -246,7 +256,7 @@ priv fn read_end(turn: std.json.Cursor, mut out: Vec<capillary.event.Event>) fai
     if turn.opt_field("error")? is .Some(error) {
         if error.kind()? == .Object {
             note = error.str_or("message", "")?
-            limit = (error.str_or("codexErrorInfo", "") catch { _ => "" }) == "usageLimitExceeded"
+            limit = capillary.json.text(error, "codexErrorInfo")? == "usageLimitExceeded"
         }
     }
     let end: capillary.event.End = match turn.str_or("status", "")? {

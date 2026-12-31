@@ -128,6 +128,7 @@ pub struct Task {
     tree: Option<capillary.tree.Tree> = .None
     /// All that is set up for either agent, for the user to look at.
     items: Vec<capillary.setup.Item> = []
+    troubles: Vec<str> = []
 }
 
 pub fn Task.new(slot: u64, folder: str) -> Task { .{ slot, folder: folder.clone(), talk: capillary.talk.Talk.new() } }
@@ -496,28 +497,34 @@ pub fn Task.stop_helper(mut t: Task, id: str, mut orders: Vec<Order>) {
         t.settle_loan(false, "The user stopped it.", mut orders)
         return
     }
+    let waits = false
     for s in t.subs {
         if s.id != id || !s.going { continue }
         let line = line_of(t.slot, s.side)
         match s.side {
             .Claude => orders.push(.Say { line, text: capillary.claude.stop_helper("stop_helper", id) }),
-            .Codex => if !s.turn.is_empty() { orders.push(.Say { line, text: capillary.codex.stop(7, id, s.turn) }) },
+            .Codex => if !s.turn.is_empty() {
+                orders.push(.Say { line, text: capillary.codex.stop(7, id, s.turn) })
+                waits = t.codex.busy && !t.codex.turn.is_empty()
+            },
         }
     }
+    // Codex would otherwise go on waiting for a helper that is gone.
+    if waits { t.tell_codex("The user stopped the helper you were waiting for. Go on without it.", mut orders) }
 }
 
 priv fn Task.answered(mut t: Task, side: capillary.event.Side, request: str, ok: bool, body: str, mut orders: Vec<Order>) -> bool {
     if side == .Claude {
         if request == "hello" && ok {
-            let (models, commands) = capillary.claude.read_lists(body) catch { _ => return false }
+            let (models, commands) = capillary.claude.read_lists(body) catch { std.json.Bad { .. } => return false }
             t.claude.models = models
             t.claude.commands = commands
             return true
         }
         return false
     }
-    if ok && request == "4" { t.codex.models = capillary.codex.read_models(body) catch { _ => [] } }
-    if ok && request == "5" { t.codex.commands = capillary.codex.read_skills(body) catch { _ => [] } }
+    if ok && request == "4" { t.codex.models = capillary.codex.read_models(body) catch { std.json.Bad { .. } => [] } }
+    if ok && request == "5" { t.codex.commands = capillary.codex.read_skills(body) catch { std.json.Bad { .. } => [] } }
     let words: Option<str> = .None
     for s in t.codex.steering { if s.0 == request { words = .Some(s.1.clone()) } }
     t.codex.steering.retain { s => s.0 != request }
@@ -728,7 +735,7 @@ priv fn Task.line_for(t: Task, q: Question) -> u64 { if q.helper { loan_line(t.s
 /// Answers question `at`. `reason` tells the agent why not, or what to do instead.
 pub fn Task.answer(mut t: Task, at: u64, a: Answer, reason: str, mut orders: Vec<Order>) {
     if at >= t.questions.len() { return }
-    let q = t.questions.remove(at) catch { _ => return }
+    let q = t.questions.remove(at) catch { std.NotFound { .. } => return }
     if a == .Always && !t.trusted.contains(trust(q.ask)) { t.trusted.push(trust(q.ask)) }
     let line = t.line_for(q)
     if q.ask.verb == HAND_OVER {
@@ -783,7 +790,7 @@ pub fn Task.reply(mut t: Task, text: str, mut orders: Vec<Order>) {
     t.questions[0].at += 1
     t.questions[0].picked = []
     if t.questions[0].at < t.questions[0].ask.queries.len() { return }
-    let q = t.questions.remove(0) catch { _ => return }
+    let q = t.questions.remove(0) catch { std.NotFound { .. } => return }
     let line = t.line_for(q)
     orders.push(.Say { line, text: match q.side { .Claude => capillary.claude.choose(q.ask, q.answers), .Codex => capillary.codex.choose(q.ask, q.answers) } })
     let said = ""

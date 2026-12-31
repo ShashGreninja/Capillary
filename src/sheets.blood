@@ -66,6 +66,9 @@ pub fn setup(t: capillary.task.Task, now: u64, width: u64) -> Vec<capillary.page
     }
     capillary.page.text("Close, but not the same: Claude also follows your own allow rules, and Codex shuts every command in a sandbox.", width, .{ ink: .Quiet, italic: true }, "", mut out)
 
+    if t.troubles.len() > 0 { heading("Not everything could be shared", mut out) }
+    for x in t.troubles { capillary.page.text(x, width, .{ ink: .Removed }, "", mut out) }
+
     let kinds: [(capillary.setup.Kind, str); 3] = [(.Skill, "Skills"), (.Server, "MCP servers"), (.Words, "Instructions")]
     for k in kinds {
         heading(k.1, mut out)

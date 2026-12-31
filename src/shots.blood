@@ -23,7 +23,7 @@ priv fn git(a: Album, args: [str]) -> str needs { std.sys.Process } fails { Trou
     for x in args { std.sys.arg(mut cmd, x) }
     std.sys.in_dir(mut cmd, a.project)
     std.sys.timeout(mut cmd, PATIENCE_NS)
-    let out = std.sys.Process.run_status(cmd) catch { _ => fail .Failed { why: "git could not be run" } }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail .Failed { why: "git could not be run" } }
     let well = match out.status { .Code { code } => code == 0, _ => false }
     if !well { fail .Failed { why: capillary.talk.shorten(out.stderr.trim(), 200) } }
     out.stdout
@@ -34,28 +34,32 @@ pub fn is_fit(project: str, home: str) -> bool { project != "/" && project != ho
 
 /// Takes a picture and returns its name.
 pub fn take(a: Album) -> str needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
-    let there = std.sys.Fs.exists(std.path.join(a.store, "HEAD")) catch { _ => false }
+    let there = std.sys.Fs.exists(std.path.join(a.store, "HEAD")) catch { std.sys.IoError { .. } => false }
     if !there { prepare(a)? }
     let _ = git(a, ["add", "--all", "--ignore-errors", "."])?
     git(a, ["write-tree"])?.trim()
 }
 
 priv fn prepare(a: Album) needs { std.sys.Process, std.sys.Fs } fails { Trouble } {
-    std.sys.Fs.make_dir_all(a.store) catch { _ => fail .Failed { why: "no place for pictures" } }
+    std.sys.Fs.make_dir_all(a.store) catch { std.sys.IoError { .. } => fail .Failed { why: "no place for pictures" } }
     let _ = git(a, ["init", "--quiet"])?
     let info = std.path.join(a.store, "info")
-    std.sys.Fs.make_dir_all(info) catch { _ => {} }
-    std.sys.write_text(std.path.join(info, "exclude"), LEFT_OUT) catch { _ => {} }
+    try {
+        std.sys.Fs.make_dir_all(info)?
+        std.sys.write_text(std.path.join(info, "exclude"), LEFT_OUT)?
+    } catch { std.sys.IoError { .. } => fail .Failed { why: "no place for pictures" } }
     // Files the project's own repository already holds need not be stored twice.
     let cmd = std.sys.command("git")
     for x in ["rev-parse", "--path-format=absolute", "--git-path", "objects"] { std.sys.arg(mut cmd, x) }
     std.sys.in_dir(mut cmd, a.project)
-    let own = std.sys.Process.run_status(cmd) catch { _ => return }
+    let own = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
     let path = own.stdout.trim()
     if path.starts_with("/") {
         let more = std.path.join(a.store, "objects/info")
-        std.sys.Fs.make_dir_all(more) catch { _ => {} }
-        std.sys.write_text(std.path.join(more, "alternates"), "$path\n") catch { _ => {} }
+        try {
+            std.sys.Fs.make_dir_all(more)?
+            std.sys.write_text(std.path.join(more, "alternates"), "$path\n")?
+        } catch { std.sys.IoError { .. } => fail .Failed { why: "no place for pictures" } }
     }
 }
 
@@ -94,5 +98,5 @@ pub fn restore(a: Album, now: str, to: str, paths: Vec<str>) needs { std.sys.Pro
         let _ = git(a, args.view_of())?
         at = end
     }
-    for p in gone { std.sys.Fs.remove(std.path.join(a.project, p)) catch { _ => fail .Failed { why: "could not remove $p" } } }
+    for p in gone { std.sys.Fs.remove(std.path.join(a.project, p)) catch { std.sys.IoError { .. } => fail .Failed { why: "could not remove $p" } } }
 }
