@@ -2,7 +2,7 @@ namespace capillary.screen
 
 priv fn shown(mut s: Screen, t: capillary.task.Task, trusted: bool, cols: u16, rows: u16) -> str {
     let app = tui.TestApp.new<capillary.link.Word>(cols, rows)
-    app.draw { v => draw(mut s, t, trusted, 0, mut v) }
+    app.draw { v => draw(mut s, t, "", trusted, 0, mut v) }
     app.text()
 }
 
@@ -77,4 +77,19 @@ test "tiny windows do not break it" {
         s.help = true
         let _ = shown(mut s, t, false, size.0, size.1)
     }
+}
+
+test "the list finds words in any order" {
+    let l: List = .{ query: tui.TextInputState.single_line(), rows: [
+        .{ source: .Open { slot: 0 }, title: "Add a flag", detail: "~/work/tool", mark: "●" },
+        .{ source: .Saved { id: "1-ab" }, title: "Fix the build", detail: "~/work/site", mark: " " },
+    ] }
+    assert l.found() == [0, 1]
+    l.query.set_text("site fix")
+    assert l.found() == [1]
+    let s = Screen.new()
+    s.list = .Some(move l)
+    let text = shown(mut s, task(), true, 80, 24)
+    assert text.contains("Fix the build")
+    assert !text.contains("Add a flag")
 }

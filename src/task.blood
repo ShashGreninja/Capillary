@@ -52,6 +52,8 @@ pub struct Question { side: capillary.event.Side, ask: capillary.event.Ask }
 pub struct Task {
     /// The task's place in the list, from which its programs' lines follow.
     slot: u64
+    /// The name of its saved files.
+    id: str = ""
     folder: str
     title: str = ""
     side: capillary.event.Side = .Claude

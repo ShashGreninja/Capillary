@@ -12,9 +12,10 @@ pub struct Job { line: u64, program: str, args: Vec<str>, cwd: str, first: str }
 /// Something for a running program: a line to say to it, or the wish that it ends.
 pub enum Post { Say { text: str }, Hang }
 
-/// What a worker reports. Clicks take the same way to the main loop, since it waits on one channel.
+/// What a worker reports. Clicks, and the ticks that turn the
+/// mark of a working agent, take the same way to the main loop, since it waits on one channel.
 @derive(Eq, Show)
-pub enum Word { Said { line: u64, text: str }, Ended { line: u64, note: str }, Clicked { entry: u64 } }
+pub enum Word { Said { line: u64, text: str }, Ended { line: u64, note: str }, Clicked { entry: u64 }, Tick }
 
 /// While a program is busy, the wait for its next words. A line to say waits at most this long.
 priv const BUSY_NS: u64 = 8_000_000
@@ -43,6 +44,20 @@ priv fn trouble(program: str, kind: std.sys.IoKind) -> str {
         .NotFound => "$program is not installed, or not on your PATH.",
         .Denied | .NotPermitted => "$program could not be started: not allowed.",
         _ => "The connection to $program was lost.",
+    }
+}
+
+/// Sends ticks while `busy` holds. `starts` wakes it, so it costs nothing while no agent works.
+pub fn tick(starts: std.sync.Channel<bool>, busy: std.sync.Atomic<bool>, words: std.sync.Channel<Word>, waker: terminal.Waker)
+    needs { std.tasks.Tasks, terminal.TermWakeSys }
+{
+    while true {
+        let _ = starts.recv() catch { _ => return }
+        while busy.load(.Relaxed) {
+            let _ = words.send(.Tick)
+            let _ = waker.wake()
+            std.tasks.sleep(std.time.millis(90)) catch { _ => return }
+        }
     }
 }
 

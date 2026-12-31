@@ -1,0 +1,73 @@
+namespace capillary.store
+
+priv fn worked(folder: str, id: str, words: str) -> capillary.task.Task {
+    let t = capillary.task.Task.new(0, folder)
+    t.id = id.clone()
+    t.title = words.clone()
+    t.claude.session = "s1"
+    t.claude.told = 2
+    t.mode = .AutoEdit
+    t.talk.add(capillary.talk.you(words))
+    t.talk.add(.{ kind: .Deed, act: .{ id: "a", verb: "Run", target: "make \"all\"\n" }, state: .Going, text: "漢字\u{1b}" })
+    t
+}
+
+test "a saved task comes back as it was, but at rest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let home = tmp.path().clone()
+        defer tmp.close()?
+        provide { std.sys.Env.Overlay(move std.sys.EnvPatch.new().set("XDG_DATA_HOME", home)?) } {
+            save(worked("/w", "1-ab", "first"))?
+            save(worked("/v", "2-ab", "second"))?
+            let list = cards()
+            assert list.len() == 2
+            let at: u64 = if list[0].id == "1-ab" { 0 } else { 1 }
+            let t = open(list[at], 3)?
+            assert t.slot == 3
+            assert t.folder == "/w"
+            assert t.mode == .AutoEdit
+            assert t.claude.session == "s1"
+            assert t.claude.told == 2
+            assert !t.claude.live
+            assert t.talk.entries[1].act.target == "make \"all\"\n"
+            assert t.talk.entries[1].text == "漢字\u{1b}"
+            assert t.talk.entries[1].state == .Stopped
+        }
+    }
+}
+
+test "broken and foreign files are passed over" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let home = tmp.path().clone()
+        defer tmp.close()?
+        provide { std.sys.Env.Overlay(move std.sys.EnvPatch.new().set("XDG_DATA_HOME", home)?) } {
+            save(worked("/w", "1-ab", "first"))?
+            let dir = std.path.join(folder(), "tasks")
+            std.sys.write_text(std.path.join(dir, "x.card"), "{\"id\":")?
+            std.sys.write_text(std.path.join(dir, "notes.txt"), "hello")?
+            assert cards().len() == 1
+            // A task that was never spoken to, or whose name is not one of ours, is not written.
+            save(capillary.task.Task.new(0, "/w"))?
+            save(worked("/w", "../../evil", "x"))?
+            assert cards().len() == 1
+        }
+    }
+}
+
+test "trust covers a folder and what is in it, not its neighbours" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("capillary")?
+        let home = tmp.path().clone()
+        defer tmp.close()?
+        provide { std.sys.Env.Overlay(move std.sys.EnvPatch.new().set("XDG_DATA_HOME", home)?) } {
+            assert !is_trusted("/w/a")
+            trust("/w/a")?
+            assert is_trusted("/w/a")
+            assert is_trusted("/w/a/b")
+            assert !is_trusted("/w/ab")
+            assert !is_trusted("/w")
+        }
+    }
+}
