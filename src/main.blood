@@ -113,6 +113,7 @@ priv fn start(folder: str, go_on: bool) -> u8
         return 1
     }
     let app: App = .{ screen: capillary.screen.Screen.new(), tasks: [fresh(0, here, there)], trusted: capillary.store.is_trusted(here), unsaved: Vec.filled<bool>(SLOTS, false), there }
+    app.screen.alone = !there.claude || !there.codex
     if go_on {
         app.screen.hint = "There is no saved task for this folder"
         for c in capillary.store.cards() {

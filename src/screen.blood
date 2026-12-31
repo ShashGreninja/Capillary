@@ -12,6 +12,8 @@ pub struct Screen {
     up: u64 = 0
     all_open: bool = false
     help: bool = false
+    /// Only one of the two programs is installed.
+    alone: bool = false
     list: Option<List> = .None
     undo: Option<Undo> = .None
     reader: Option<Reader> = .None
@@ -357,7 +359,7 @@ priv fn transcript(mut s: Screen, t: capillary.task.Task, height: u64, c: capill
     let skip = if have > need { have - need } else { 0 }
     v.col(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), background: c.ground, padding: tui.Insets.x(2), clip: true }) { v =>
         if total == 0 {
-            welcome(t, height, c, mut v)
+            welcome(t, s.alone, height, c, mut v)
             return
         }
         let left = height
@@ -375,13 +377,13 @@ priv fn transcript(mut s: Screen, t: capillary.task.Task, height: u64, c: capill
     }
 }
 
-priv fn welcome(t: capillary.task.Task, height: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+priv fn welcome(t: capillary.task.Task, alone: bool, height: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
     v.spacer(.Fill, .Fixed((height / 3).to_u16()))
     v.text("c a p i l l a r y", foreground: c.text, background: c.ground)
     v.text("━━━", foreground: c.pulse, background: c.ground)
     v.spacer(.Fill, .Fixed(1))
     v.text_untrusted(t.folder, foreground: c.quiet, background: c.ground)
-    v.text("Ctrl+T changes who works. F1 shows all keys.", foreground: c.quiet, background: c.ground)
+    v.text(if alone { "F1 shows all keys." } else { "Ctrl+T changes who works. F1 shows all keys." }, foreground: c.quiet, background: c.ground)
 }
 
 priv fn question_rows(q: capillary.task.Question, rows: u64) -> u64 {
