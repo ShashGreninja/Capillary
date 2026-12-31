@@ -1,0 +1,84 @@
+/// The lines here were recorded from Claude Code 2.1.358, then shortened and stripped of names,
+/// paths and session numbers.
+namespace capillary.claude
+
+priv fn one(line: str) -> Vec<capillary.event.Event> fails { std.json.Bad } {
+    let out: Vec<capillary.event.Event> = []
+    read(line, mut out)?
+    out
+}
+
+test "a turn starts with the session to resume" {
+    let out = one(r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"s1","tools":["Bash"],"model":"claude-haiku-5-5"}"#)?
+    assert out[0] == .Ready { session: "s1", model: "claude-haiku-5-5" }
+    assert out[1] == .TurnStarted { id: "" }
+}
+
+test "text comes in pieces and is not repeated by the whole message" {
+    let piece = one(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"do\nne"}},"parent_tool_use_id":null}"#)?
+    assert piece.len() == 1
+    assert piece[0] == .Text { within: "", text: "do\nne" }
+    let whole = one(r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"do\nne"}]},"parent_tool_use_id":null}"#)?
+    assert whole.len() == 1
+    assert whole[0] == .TextEnd { within: "" }
+}
+
+test "a helper's text comes whole and is kept" {
+    let out = one(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"found it"}]},"parent_tool_use_id":"t9"}"#)?
+    assert out[0] == .Text { within: "t9", text: "found it" }
+}
+
+test "a file being written becomes one action" {
+    let out = one(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"/w/a.txt","content":"one"}}]},"parent_tool_use_id":null}"#)?
+    assert out[0] == .Began { act: .{ id: "t1", verb: "Write", target: "/w/a.txt", detail: "one" } }
+}
+
+test "a question carries what its answer needs" {
+    let out = one(r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/w/a.txt","content":"one"},"tool_use_id":"t1"}}"#)?
+    let .Asks { ask } = out[0] else { assert false; return }
+    assert ask.verb == "Write"
+    assert ask.act == "t1"
+    let yes = std.json.Doc.parse(allow(ask).trim())?
+    assert std.json.encode(yes.to_value()).contains("\"behavior\":\"allow\"")
+    assert allow(ask).contains(r#""updatedInput":{"file_path":"/w/a.txt","content":"one"}"#)
+    assert refuse(ask, "say \"please\"").contains(r#""message":"say \"please\"""#)
+}
+
+test "results are strings or lists of blocks" {
+    let plain_one = one(r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"File created"}]}}"#)?
+    assert plain_one[0] == .Done { act: "t1", ok: true, output: "File created" }
+    let blocks = one(r#"{"type":"user","message":{"content":[{"tool_use_id":"t2","type":"tool_result","is_error":true,"content":[{"type":"text","text":"a"},{"type":"image"},{"type":"text","text":"b"}]}]}}"#)?
+    assert blocks[0] == .Done { act: "t2", ok: false, output: "a\nb" }
+}
+
+test "the words Claude repeats back are not a result" {
+    assert one(r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]},"isReplay":true}"#)?.len() == 0
+    assert one(r#"{"type":"user","message":{"role":"user","content":"hi"}}"#)?.len() == 0
+}
+
+test "allowances are named and rounded" {
+    let out = one(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.38,"resetsAt":1798707600},"seven_day":{"utilization":0.16,"resetsAt":1799186400}}}}"#)?
+    let .Usage { allowances } = out[0] else { assert false; return }
+    assert allowances[0] == .{ name: "5 hours", percent: 38, resets: 1798707600 }
+    assert allowances[1] == .{ name: "week", percent: 16, resets: 1799186400 }
+}
+
+test "a turn can finish, be stopped or fail" {
+    assert one(r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#)?[0] == .TurnEnded { end: .Finished, note: "" }
+    assert one(r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#)?[0] == .TurnEnded { end: .Stopped, note: "" }
+    assert one(r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit · resets 2pm"}"#)?[0] == .TurnEnded { end: .LimitReached, note: "You've hit your limit · resets 2pm" }
+}
+
+test "unknown messages are skipped" {
+    assert one(r#"{"type":"something_new","x":1}"#)?.len() == 0
+    assert one(r#"{"type":"system","subtype":"thinking_tokens","estimated_tokens":50}"#)?.len() == 0
+}
+
+test "what is said stays one line" {
+    let line = say("two\nlines \"quoted\"")
+    assert line.lines().len() == 1
+    assert line.ends_with("\n")
+    let _ = std.json.Doc.parse(line.trim())?
+    let _ = std.json.Doc.parse(hello("h1").trim())?
+    let _ = std.json.Doc.parse(set_model("m1", "opus").trim())?
+}

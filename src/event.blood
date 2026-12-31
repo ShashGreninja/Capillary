@@ -1,0 +1,51 @@
+/// What a coding agent can tell Capillary, whichever program it runs in. The screen and the saved
+/// sessions only know these; `capillary.claude` and `capillary.codex` turn each program's own
+/// messages into them.
+namespace capillary.event
+
+/// The two programs that can work on a task.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Side { Claude, Codex }
+
+pub fn Side.other(s: Side) -> Side { match s { .Claude => .Codex, .Codex => .Claude } }
+
+pub fn Side.title(s: Side) -> str { match s { .Claude => "Claude", .Codex => "Codex" } }
+
+/// Something the agent does: one folded line in the transcript.
+/// `within` is the action of the helper that did it, or empty for the agent itself.
+@derive(Eq, Show, std.Json)
+pub struct Act { id: str, within: str = "", verb: str, target: str, detail: str = "" }
+
+/// A question the agent cannot go on without. `token` is what the answer must carry back.
+@derive(Eq, Show)
+pub struct Ask { token: str, act: str, verb: str, target: str, detail: str = "", input: str = "" }
+
+/// How much of one allowance is gone. `resets` is in seconds since 1970, or 0 when not reported.
+@derive(Eq, Show, std.Json)
+pub struct Allowance { name: str, percent: u64, resets: u64 = 0 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum End { Finished, Stopped, Failed, LimitReached }
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The program is ready, and `session` is what resumes this conversation.
+    Ready { session: str, model: str },
+    TurnStarted { id: str },
+    /// A piece of the reply, to add to what came before.
+    Text { within: str, text: str },
+    /// The reply so far is complete; the next `Text` starts a new paragraph.
+    TextEnd { within: str },
+    Thinking,
+    Began { act: Act },
+    Output { act: str, text: str },
+    Done { act: str, ok: bool, output: str },
+    Asks { ask: Ask },
+    /// The program no longer needs an answer to this question.
+    Unasked { token: str },
+    Usage { allowances: Vec<Allowance> },
+    TurnEnded { end: End, note: str },
+    /// The program answered one of Capillary's own requests.
+    Answered { request: str, ok: bool, body: str },
+    Trouble { note: str },
+}

@@ -1,0 +1,228 @@
+/// Speaks to Claude Code, run as `claude -p` with JSON lines both ways.
+namespace capillary.claude
+
+/// Reads one line from the program and adds what it means to `out`. Kinds of message this does
+/// not know are skipped, since newer versions of Claude Code add more.
+pub fn read(line: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let m = std.json.Cursor.new(bytes.view_of())
+    let within = m.str_or("parent_tool_use_id", "") catch { _ => "" }
+    match m.str_or("type", "")? {
+        "system" => read_system(m, mut out)?,
+        "stream_event" => read_piece(m.field("event")?, within, mut out)?,
+        "assistant" => read_whole(m.field("message")?, within, mut out)?,
+        "user" => read_results(m.field("message")?, mut out)?,
+        "control_request" => read_request(m, mut out)?,
+        "control_cancel_request" => out.push(.Unasked { token: m.str_or("request_id", "")? }),
+        "control_response" => read_answer(m.field("response")?, mut out)?,
+        "rate_limit_event" => read_usage(m.field("rate_limit_info")?, mut out)?,
+        "result" => read_end(m, mut out)?,
+        _ => {}
+    }
+}
+
+priv fn read_system(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    if m.str_or("subtype", "")? == "init" {
+        out.push(.Ready { session: m.str_or("session_id", "")?, model: m.str_or("model", "")? })
+        out.push(.TurnStarted { id: "" })
+    }
+}
+
+/// Text arrives in pieces. Everything else is taken from the whole message that follows them.
+priv fn read_piece(e: std.json.Cursor, within: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    match e.str_or("type", "")? {
+        "content_block_delta" => {
+            let delta = e.field("delta")?
+            match delta.str_or("type", "")? {
+                "text_delta" => out.push(.Text { within: within.clone(), text: delta.str_or("text", "")? }),
+                "thinking_delta" => out.push(.Thinking),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn read_whole(message: std.json.Cursor, within: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let blocks = message.field("content")?
+    while blocks.next_elem()? is .Some(block) {
+        match block.str_or("type", "")? {
+            "text" => {
+                // A helper's text only comes whole, never in pieces.
+                if !within.is_empty() { out.push(.Text { within: within.clone(), text: block.str_or("text", "")? }) }
+                out.push(.TextEnd { within: within.clone() })
+            }
+            "tool_use" => {
+                let (verb, target, detail) = describe(block.str_or("name", "")?, block.field("input")?)?
+                out.push(.Began { act: .{ id: block.str_or("id", "")?, within: within.clone(), verb, target, detail } })
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn read_results(message: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let blocks = message.field("content")?
+    if blocks.kind()? != .Array { return }
+    while blocks.next_elem()? is .Some(block) {
+        if block.str_or("type", "")? != "tool_result" { continue }
+        let output = if block.opt_field("content")? is .Some(content) { plain(content)? } else { "" }
+        out.push(.Done { act: block.str_or("tool_use_id", "")?, ok: !block.bool_or("is_error", false)?, output })
+    }
+}
+
+/// A result is either a string or a list of blocks, of which only the text can be shown.
+priv fn plain(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    if content.kind()? == .Str { return content.as_str()? }
+    let text = ""
+    if content.kind()? != .Array { return text }
+    let blocks = content
+    while blocks.next_elem()? is .Some(block) {
+        if block.str_or("type", "")? != "text" { continue }
+        if !text.is_empty() { text.push("\n") }
+        text.push(block.str_or("text", "")?)
+    }
+    text
+}
+
+priv fn read_request(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let r = m.field("request")?
+    if r.str_or("subtype", "")? != "can_use_tool" { return }
+    let input = r.field("input")?
+    let (verb, target, detail) = describe(r.str_or("tool_name", "")?, input)?
+    out.push(.Asks { ask: .{
+        token: m.str_or("request_id", "")?, act: r.str_or("tool_use_id", "")?, verb, target, detail,
+        input: std.text.from_utf8_slice(input.raw()?) ?? "{}",
+    } })
+}
+
+priv fn read_answer(r: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let ok = r.str_or("subtype", "")? == "success"
+    let body = if r.opt_field(if ok { "response" } else { "error" })? is .Some(b) {
+        std.text.from_utf8_slice(b.raw()?) ?? ""
+    } else { "" }
+    out.push(.Answered { request: r.str_or("request_id", "")?, ok, body })
+}
+
+priv fn read_usage(info: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let allowances: Vec<capillary.event.Allowance> = []
+    if info.opt_field("unifiedWindows")? is .Some(found) {
+        let windows = found
+        while windows.next_field()? is .Some(w) {
+            let used = w.value.f64_or("utilization", 0.0)?
+            allowances.push(.{
+                name: window_name(w.key_str()?),
+                percent: (std.num.clamp(used, 0.0, 1.0) * 100.0 + 0.5).to_u64(),
+                resets: w.value.u64_or("resetsAt", 0)?,
+            })
+        }
+    }
+    if allowances.len() > 0 { out.push(.Usage { allowances }) }
+}
+
+priv fn window_name(key: str) -> str {
+    match key { "five_hour" => "5 hours", "seven_day" => "week", _ => key.replace("_", " ") }
+}
+
+priv fn read_end(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
+    let note = m.str_or("result", "") catch { _ => "" }
+    let failed = m.bool_or("is_error", false)?
+    let end: capillary.event.End = if m.str_or("subtype", "")? == "error_during_execution" && note.is_empty() { .Stopped }
+        else if failed && is_limit(note) { .LimitReached }
+        else if failed { .Failed }
+        else { .Finished }
+    out.push(.TurnEnded { end, note: if end == .Finished { "" } else { note } })
+}
+
+priv fn is_limit(note: str) -> bool {
+    let low = std.text.ascii_lower_str(note)
+    low.contains("limit") && (low.contains("reached") || low.contains("hit your") || low.contains("resets"))
+}
+
+/// The verb, target and hidden detail that stand for a tool call on one line.
+pub fn describe(tool: str, input: std.json.Cursor) -> (str, str, str) fails { std.json.Bad } {
+    match tool {
+        "Bash" => ("Run", input.str_or("command", "")?, input.str_or("description", "")?),
+        "Read" => ("Read", input.str_or("file_path", "")?, ""),
+        "Write" => ("Write", input.str_or("file_path", "")?, input.str_or("content", "")?),
+        "Edit" => ("Edit", input.str_or("file_path", "")?, change(input.str_or("old_string", "")?, input.str_or("new_string", "")?)),
+        "Grep" | "Glob" => ("Search", input.str_or("pattern", "")?, input.str_or("path", "")?),
+        "WebFetch" => ("Fetch", input.str_or("url", "")?, input.str_or("prompt", "")?),
+        "WebSearch" => ("Look up", input.str_or("query", "")?, ""),
+        "Task" | "Agent" => ("Helper", input.str_or("description", "")?, input.str_or("prompt", "")?),
+        "Skill" => ("Skill", input.str_or("skill", "")?, input.str_or("args", "")?),
+        _ => (tool.clone(), "", std.text.from_utf8_slice(input.raw()?) ?? ""),
+    }
+}
+
+priv fn change(old: str, new: str) -> str {
+    let text = ""
+    for line in old.lines() { text.push("- $line\n") }
+    for line in new.lines() { text.push("+ $line\n") }
+    text
+}
+
+/// The line that says something to Claude. Sent during a turn, it steers that turn.
+pub fn say(text: str) -> str {
+    let quoted = std.json.encode(text)
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":$quoted}]},\"parent_tool_use_id\":null,\"session_id\":\"\"}\n"
+}
+
+/// The first line to send. Its answer lists the models, commands and helpers there are.
+pub fn hello(request: str) -> str { control(request, "\"subtype\":\"initialize\"") }
+
+pub fn stop(request: str) -> str { control(request, "\"subtype\":\"interrupt\"") }
+
+pub fn set_model(request: str, model: str) -> str {
+    let quoted = std.json.encode(model)
+    control(request, "\"subtype\":\"set_model\",\"model\":$quoted")
+}
+
+pub fn set_mode(request: str, mode: str) -> str {
+    let quoted = std.json.encode(mode)
+    control(request, "\"subtype\":\"set_permission_mode\",\"mode\":$quoted")
+}
+
+priv fn control(request: str, body: str) -> str {
+    let id = std.json.encode(request)
+    "{\"type\":\"control_request\",\"request_id\":$id,\"request\":{$body}}\n"
+}
+
+pub fn allow(ask: capillary.event.Ask) -> str {
+    let input = if ask.input.is_empty() { "{}" } else { ask.input.clone() }
+    reply(ask.token, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
+}
+
+pub fn refuse(ask: capillary.event.Ask, reason: str) -> str {
+    let message = std.json.encode(if reason.is_empty() { "The user refused this." } else { reason.clone() })
+    reply(ask.token, "{\"behavior\":\"deny\",\"message\":$message}")
+}
+
+priv fn reply(token: str, body: str) -> str {
+    let id = std.json.encode(token)
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$id,\"response\":$body}}\n"
+}
+
+/// How to start Claude Code. Empty strings leave a choice to Claude Code itself.
+pub struct Start { mode: str = "manual", model: str = "", effort: str = "", resume: str = "" }
+
+pub fn arguments(s: Start) -> Vec<str> {
+    let args: Vec<str> = [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio",
+        "--permission-mode", s.mode.clone(),
+    ]
+    if !s.model.is_empty() {
+        args.push("--model")
+        args.push(s.model.clone())
+    }
+    if !s.effort.is_empty() {
+        args.push("--effort")
+        args.push(s.effort.clone())
+    }
+    if !s.resume.is_empty() {
+        args.push("--resume")
+        args.push(s.resume.clone())
+    }
+    args
+}
