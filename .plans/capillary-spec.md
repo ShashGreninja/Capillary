@@ -35,7 +35,8 @@ and moving a live task from one model to the other. It is open source for others
   Approvals come back to capillary as the host.
 - **Codex:** `codex app-server` over stdio, using threads, turns, steering, interrupts, approvals, rate limits and skills.
 - Each connection turns its CLI's messages into one shared event type. The interface only sees that type.
-- Unknown messages are ignored and logged, never fatal: both protocols change, and Codex marks its app server experimental.
+- Unknown messages are ignored, never fatal: both protocols change, and Codex marks its app server experimental. They are not
+  logged, because they can hold private text.
 - A CLI that crashes ends its turn with a clear message. The session stays open and can resume.
 
 ### Must be proven before building on it
@@ -67,7 +68,7 @@ If one fails, the feature falls back as described below or is documented as miss
 | Mode | Claude Code | Codex |
 |---|---|---|
 | Read only | `manual`; capillary refuses edits and commands that ask | Read-only sandbox, no approvals |
-| Ask (default) | `manual`; capillary shows each request | Read-only sandbox, asks to go further |
+| Ask (default) | `manual`; capillary shows each request | Workspace-write sandbox, asks before all but harmless commands. With a read-only sandbox it asked twice for each |
 | Auto-edit | `acceptEdits` | Workspace-write sandbox, asks to go further |
 
 - These are close, not identical. Claude also follows the user's own allow rules, and Codex enforces its sandbox. The mode screen says so.
