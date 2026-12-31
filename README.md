@@ -8,9 +8,9 @@
 
 [Install](#install) · [What it does](#what-it-does) · [Keys](#keys) · [Your subscriptions](#your-subscriptions) · [Benchmarks](BENCHMARKS.md) · [Known limits](#known-limits)
 
-<a href="https://cdn.jsdelivr.net/gh/ShashGreninja/Capillary@da7080bfdb95c524da113b1652bb96677cb8e4e4/share/media/capillary.mp4"><img src="share/media/preview.webp" width="800" alt="Capillary in 28 seconds: click to watch with sound"></a>
+<a href="https://cdn.jsdelivr.net/gh/ShashGreninja/Capillary@ebee62b86b2eb84c491a12ca28d86fbf9e518f1e/share/media/capillary.mp4"><img src="share/media/preview.webp" width="800" alt="Capillary in 28 seconds: click to watch with sound"></a>
 
-**[▶ Watch it with sound](https://cdn.jsdelivr.net/gh/ShashGreninja/Capillary@da7080bfdb95c524da113b1652bb96677cb8e4e4/share/media/capillary.mp4)** (28 seconds, with some flashing)
+**[▶ Watch it with sound](https://cdn.jsdelivr.net/gh/ShashGreninja/Capillary@ebee62b86b2eb84c491a12ca28d86fbf9e518f1e/share/media/capillary.mp4)** (28 seconds, with some flashing)
 
 </div>
 
