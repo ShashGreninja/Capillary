@@ -59,6 +59,6 @@ priv fn tell(e: capillary.talk.Entry) -> str {
             if (e.state == .Badly || told) && !e.text.trim().is_empty() { line.push("${capillary.talk.shorten(e.text.trim(), 1200)}\n") }
             line
         }
-        .Note | .Switch => "",
+        .Thought | .Note | .Switch => "",
     }
 }

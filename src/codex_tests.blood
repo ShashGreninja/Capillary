@@ -112,3 +112,10 @@ test "extra setup goes in when a conversation opens" {
     assert (tools.next_elem()? is .Some(_))
     assert !open(2, .{ cwd: "/w", resume: "th1", hands_over: true }).contains("dynamicTools")
 }
+
+test "thinking is asked for and told" {
+    assert say(1, "th1", "hi").contains("\"summary\":\"detailed\"")
+    assert one(r#"{"method":"item/started","params":{"threadId":"th1","turnId":"u1","item":{"type":"reasoning","id":"r1","summary":[],"content":[]}}}"#)? == [.Thinking { within: "", text: "" }]
+    assert one(r#"{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th1","turnId":"u1","itemId":"r1","summaryIndex":0,"delta":"**Looking**"}}"#)? == [.Thinking { within: "", text: "**Looking**" }]
+    assert one(r#"{"method":"item/completed","params":{"threadId":"th1","turnId":"u1","item":{"type":"reasoning","id":"r1","summary":["**Looking**"],"content":[]}}}"#)? == [.ThoughtEnd { within: "" }]
+}

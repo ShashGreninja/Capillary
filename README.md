@@ -29,10 +29,12 @@ live task from one to the other without losing the thread. Written in [Blood](ht
   this needs are kept apart from your project and its git history.
 - **Runs up to eight tasks at once.** A second task in a folder can have a git worktree of its own, to apply or
   discard with Ctrl+G. Closed tasks are saved; Ctrl+P finds them, and `capillary -c` goes on with the last one.
+- **Shows its thinking.** While an agent thinks you see for how long, and what it tells about it. Afterwards that folds to one
+  line; click it or press Ctrl+O to read it. These are the programs' own summaries, not every thought.
 - **Keeps you in charge.** Type while an agent works to steer it, Esc to stop it, Ctrl+K to stop one helper.
   Questions show what would change. Read only, Ask, Auto-edit and Plan work for both agents.
 
-F1 shows all keys.
+Press `?` to see all keys. F3 chooses the model and how hard it thinks.
 
 ## Get started
 

@@ -29,7 +29,8 @@ pub fn read(line: str, session: str, mut out: Vec<capillary.event.Event>) fails 
     match method {
         "turn/started" => out.push(.TurnStarted { id: p.field("turn")?.str_or("id", "")? }),
         "item/agentMessage/delta" => out.push(.Text { within, text: p.str_or("delta", "")? }),
-        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => out.push(.Thinking),
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => out.push(.Thinking { within, text: p.str_or("delta", "")? }),
+        "item/reasoning/summaryPartAdded" => out.push(.Thinking { within, text: "\n\n" }),
         "item/commandExecution/outputDelta" => out.push(.Output { act: p.str_or("itemId", "")?, text: p.str_or("delta", "")? }),
         "item/started" => read_item(p.field("item")?, within, false, mut out)?,
         "item/completed" => read_item(p.field("item")?, within, true, mut out)?,
@@ -69,6 +70,10 @@ priv fn read_item(item: std.json.Cursor, within: str, ended: bool, mut out: Vec<
     let kind = item.str_or("type", "")?
     if kind == "agentMessage" {
         if ended { out.push(.TextEnd { within: within.clone() }) }
+        return
+    }
+    if kind == "reasoning" {
+        out.push(if ended { .ThoughtEnd { within: within.clone() } } else { .Thinking { within: within.clone(), text: "" } })
         return
     }
     if kind == "plan" {
@@ -312,7 +317,8 @@ priv fn input(text: str) -> str { "\"input\":[{\"type\":\"text\",\"text\":${std.
 pub struct Choice { model: str = "", effort: str = "", sandbox: str = "", approval: str = "", planning: Option<bool> = .None }
 
 pub fn say(id: u64, thread: str, text: str, c: Choice = Choice {}) -> str {
-    let p = "{\"threadId\":${std.json.encode(thread)},${input(text)}"
+    // With "auto" Codex says that it thinks, but mostly not what.
+    let p = "{\"threadId\":${std.json.encode(thread)},${input(text)},\"summary\":\"detailed\""
     if !c.model.is_empty() { p.push(",\"model\":${std.json.encode(c.model)}") }
     if !c.effort.is_empty() { p.push(",\"effort\":${std.json.encode(c.effort)}") }
     if !c.approval.is_empty() { p.push(",\"approvalPolicy\":\"${c.approval}\"") }

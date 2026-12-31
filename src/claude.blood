@@ -33,14 +33,18 @@ priv fn read_system(m: std.json.Cursor, mut out: Vec<capillary.event.Event>) fai
     }
 }
 
-/// Text arrives in pieces. Everything else is taken from the whole message that follows them.
+/// Text and thinking arrive in pieces. Everything else is taken from the whole message that follows them.
 priv fn read_piece(e: std.json.Cursor, within: str, mut out: Vec<capillary.event.Event>) fails { std.json.Bad } {
     match e.str_or("type", "")? {
+        "content_block_start" => {
+            // What it thinks is often told only at the end, but the reader should know that it does.
+            if e.field("content_block")?.str_or("type", "")? == "thinking" { out.push(.Thinking { within: within.clone(), text: "" }) }
+        }
         "content_block_delta" => {
             let delta = e.field("delta")?
             match delta.str_or("type", "")? {
                 "text_delta" => out.push(.Text { within: within.clone(), text: delta.str_or("text", "")? }),
-                "thinking_delta" => out.push(.Thinking),
+                "thinking_delta" => out.push(.Thinking { within: within.clone(), text: delta.str_or("thinking", "")? }),
                 _ => {}
             }
         }
@@ -56,6 +60,10 @@ priv fn read_whole(message: std.json.Cursor, within: str, mut out: Vec<capillary
                 // A helper's text only comes whole, never in pieces.
                 if !within.is_empty() { out.push(.Text { within: within.clone(), text: block.str_or("text", "")? }) }
                 out.push(.TextEnd { within: within.clone() })
+            }
+            "thinking" => {
+                if !within.is_empty() { out.push(.Thinking { within: within.clone(), text: block.str_or("thinking", "")? }) }
+                out.push(.ThoughtEnd { within: within.clone() })
             }
             "tool_use" => {
                 let (verb, target, detail) = describe(block.str_or("name", "")?, block.field("input")?)?
@@ -345,6 +353,8 @@ pub fn arguments(s: Start) -> Vec<str> {
     let args: Vec<str> = [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio",
+        // Without this, Claude Code says that it thinks but not what. An older version ignores it.
+        "--settings", "{\"showThinkingSummaries\":true}",
         "--permission-mode", s.mode.clone(),
     ]
     if !s.model.is_empty() {

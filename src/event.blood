@@ -40,7 +40,9 @@ pub enum Event {
     Text { within: str, text: str },
     /// The reply so far is complete; the next `Text` starts a new paragraph.
     TextEnd { within: str },
-    Thinking,
+    /// The agent thinks. `text` adds to what it tells about that, and may be empty.
+    Thinking { within: str, text: str },
+    ThoughtEnd { within: str },
     Began { act: Act },
     Output { act: str, text: str },
     Done { act: str, ok: bool, output: str },

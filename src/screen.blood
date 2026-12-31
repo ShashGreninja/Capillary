@@ -148,7 +148,7 @@ priv fn Screen.lay_out(mut s: Screen, talk: capillary.talk.Talk, folder: str, wi
         }
         if s.sheet.revs[i] == talk.revs[i] { continue }
         let lines: Vec<capillary.page.Line> = []
-        entry(talk.entries[i], folder, s.sheet.open[i], width, mut lines)
+        entry(talk.entries[i], talk.clock, folder, s.sheet.open[i], width, mut lines)
         let before = s.sheet.lines[i].len()
         // Someone reading further up stays where they are while new lines arrive below.
         if s.up > 0 && lines.len() > before { s.up += lines.len() - before }
@@ -160,7 +160,7 @@ priv fn Screen.lay_out(mut s: Screen, talk: capillary.talk.Talk, folder: str, wi
 priv fn run(text: str, ink: capillary.page.Ink, bold: bool) -> capillary.page.Run { .{ text: text.clone(), look: .{ ink, bold } } }
 
 /// The lines of one entry, with the empty line that sets it apart.
-priv fn entry(e: capillary.talk.Entry, folder: str, open: bool, width: u64, mut out: Vec<capillary.page.Line>) {
+priv fn entry(e: capillary.talk.Entry, clock: i64, folder: str, open: bool, width: u64, mut out: Vec<capillary.page.Line>) {
     match e.kind {
         .You => {
             out.push(.{ runs: [] })
@@ -172,6 +172,7 @@ priv fn entry(e: capillary.talk.Entry, folder: str, open: bool, width: u64, mut 
             if e.within.is_empty() { capillary.page.markdown(e.text, width, mut out) }
             else { capillary.page.text(e.text.trim(), width, .{ ink: .Quiet }, "    │ ", mut out) }
         }
+        .Thought => thought(e, clock, open, width, mut out),
         .Deed => deed(e, folder, open, width, mut out),
         .Note => {
             out.push(.{ runs: [] })
@@ -182,6 +183,31 @@ priv fn entry(e: capillary.talk.Entry, folder: str, open: bool, width: u64, mut 
             out.push(.{ runs: [run("── ", .Quiet, false), run(e.side.title(), .Accent, true), run(" has the task ──", .Quiet, false)] })
         }
     }
+}
+
+/// While it goes on, the newest lines of a thought are shown. Afterwards one line tells what it was about.
+priv fn thought(e: capillary.talk.Entry, clock: i64, open: bool, width: u64, mut out: Vec<capillary.page.Line>) {
+    let going = e.state == .Going
+    let text = capillary.page.clean(e.text.replace("**", "")).trim().clone()
+    if !going && text.is_empty() && e.took < 1500 { return }
+    let indent = if e.within.is_empty() { "" } else { "    " }
+    let body: Vec<capillary.page.Line> = []
+    if !text.is_empty() { capillary.page.text(text, width, .{ ink: .Quiet, italic: true }, "$indent  │ ", mut body) }
+    if going {
+        out.push(.{ runs: [run("$indent◌ ", .Accent, false), run("Thinking", .Plain, false), run(" · ${lasted(clock - e.begun)}", .Quiet, false)] })
+    } else {
+        let head = "$indent· Thought for ${lasted(e.took)}"
+        let used = head.str_width() + 2
+        let gist = if open || width < used + 12 { "" } else { "  ${ui.tokens.fit(text.split("\n")[0], width - used, .Right)}" }
+        out.push(.{ runs: [run(head, .Quiet, false), .{ text: gist, look: .{ ink: .Quiet, italic: true } }] })
+    }
+    let from = if open { 0 } else if going && body.len() > 5 { body.len() - 5 } else if going { 0 } else { body.len() }
+    for i in from..body.len() { out.push(body[i].clone()) }
+}
+
+priv fn lasted(ms: i64) -> str {
+    let s = std.num.max((ms + 500) / 1000, 1)
+    if s < 60 { "$s s" } else { "${s / 60} min ${s % 60} s" }
 }
 
 /// Paths inside the project without the part they all share.
@@ -231,7 +257,8 @@ pub fn draw(mut s: Screen, t: capillary.task.Task, others: str, trusted: bool, n
     let input_rows = std.num.clamp(s.input.line_count(), 1, std.num.max(rows / 3, 1))
     let shown = if t.questions.len() > 0 { preview(t, t.questions[0], std.num.max(cols, 12) - 4, std.num.max(rows / 3, 1)) } else { [] }
     let ask_rows: u64 = if t.questions.len() > 0 { question_rows(t.questions[0], rows) + shown.len() } else if t.offer { 2 } else { 0 }
-    let fixed = input_rows + 2 + 1 + ask_rows
+    let hint_rows: u64 = if rows >= 14 { 1 } else { 0 }
+    let fixed = input_rows + 2 + 1 + hint_rows + ask_rows
     let height = if rows > fixed + 1 { rows - fixed } else { 1 }
     s.height = height
     let width = std.num.min(if cols > 6 { cols - 4 } else { 2 }, WIDEST)
@@ -245,6 +272,7 @@ pub fn draw(mut s: Screen, t: capillary.task.Task, others: str, trusted: bool, n
             tui.text_input(mut v, "say", mut s.input, if t.busy() { "Add to this while ${t.side.title()} works…" } else { "What should ${t.side.title()} do?" },
                 foreground: c.text, background: c.field, placeholder_color: c.quiet, height: .Fixed(input_rows.to_u16()))
         }
+        if hint_rows > 0 { hints(s, t, cols, c, mut v) }
         status(s, t, others, now, cols, c, mut v)
     }
     if !trusted { trust(t.folder, c, mut v) }
@@ -366,12 +394,12 @@ priv fn transcript(mut s: Screen, t: capillary.task.Task, height: u64, c: capill
         for i in first..s.sheet.lines.len() {
             let from = if i == first { skip } else { 0 }
             let n = s.sheet.lines[i].len()
-            let is_deed = t.talk.entries[i].kind == .Deed
+            let opens = t.talk.entries[i].kind == .Deed || t.talk.entries[i].kind == .Thought
             for k in from..n {
                 if left == 0 { return }
                 left -= 1
                 line(s.sheet.lines[i][k], c, c.ground, mut v)
-                if is_deed && k == 0 { v.on_click(.Clicked { entry: i }) }
+                if opens && k == 0 { v.on_click(.Clicked { entry: i }) }
             }
         }
     }
@@ -383,7 +411,7 @@ priv fn welcome(t: capillary.task.Task, alone: bool, height: u64, c: capillary.t
     v.text("━━━", foreground: c.pulse, background: c.ground)
     v.spacer(.Fill, .Fixed(1))
     v.text_untrusted(t.folder, foreground: c.quiet, background: c.ground)
-    v.text(if alone { "F1 shows all keys." } else { "Ctrl+T changes who works. F1 shows all keys." }, foreground: c.quiet, background: c.ground)
+    v.text(if alone { "Press ? to see all keys." } else { "Ctrl+T changes who works. Press ? to see all keys." }, foreground: c.quiet, background: c.ground)
 }
 
 priv fn question_rows(q: capillary.task.Question, rows: u64) -> u64 {
@@ -461,6 +489,30 @@ priv fn offer(t: capillary.task.Task, c: capillary.theme.Theme, mut v: tui.View<
     }
 }
 
+/// The keys that matter now, as many as fit. All of them are on the help page.
+priv fn hints(s: Screen, t: capillary.task.Task, cols: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
+    let keys: Vec<(str, str)> = [if s.input.is_empty() { ("?", "help") } else { ("F1", "help") }]
+    if t.busy() { keys.push(("Esc", "stop")) }
+    if s.input.is_empty() { keys.push(("/", "commands")) }
+    keys.push(("F3", "model and effort"))
+    if !s.alone { keys.push(("Ctrl+T", "to ${t.side.other().title()}")) }
+    keys.push(("Shift+Tab", "mode"))
+    keys.push(("Ctrl+O", "details"))
+    let room = std.num.max(cols, 4) - 4
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: c.ground, padding: tui.Insets.x(2), gap: 3, clip: true }) { v =>
+        let used: u64 = 0
+        for k in keys {
+            let more = k.0.str_width() + 1 + k.1.str_width()
+            if used + more > room { return }
+            used += more + 3
+            v.rich(tui.TextOptions { background: c.ground }) { v =>
+                v.span(k.0, tui.Style { foreground: c.text, background: c.ground })
+                v.span(" ${k.1}", tui.Style { foreground: c.quiet, background: c.ground })
+            }
+        }
+    }
+}
+
 priv fn status(s: Screen, t: capillary.task.Task, others: str, now: u64, cols: u64, c: capillary.theme.Theme, mut v: tui.View<capillary.link.Word>) {
     let h = t.half(t.side)
     let mark = if h.busy { tui.kit.spinner_glyph(now / 90_000_000) } else { "●" }
@@ -507,11 +559,11 @@ pub const KEYS: [(str, str); 23] = [
     ("Shift+Tab", "Read only, Ask, Auto-edit, Plan"),
     ("Y, A, N", "Answer: yes, always, no. Or type why not"),
     ("Ctrl+B, Ctrl+F", "Undo the last turn's changes, or put them back"),
-    ("Ctrl+O", "Open or close everything the agents did; click for one"),
+    ("Ctrl+O", "Open or close all that agents did and thought; click for one"),
     ("PgUp, PgDn, wheel", "Look back"),
     ("Up, Down", "Things you said before"),
     ("F2", "Next theme"),
-    ("F1", "These keys"),
+    ("?, F1", "These keys. ? only while nothing is typed"),
     ("Ctrl+C", "Clear what you typed; twice to leave"),
 ]
 

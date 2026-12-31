@@ -248,6 +248,7 @@ priv fn take(mut a: App, w: capillary.link.Word, posts: Vec<std.sync.Channel<cap
     match w {
         .Said { line, text } => {
             let slot = line / capillary.task.SEATS
+            a.tasks[slot].talk.at(std.sys.Clock.wall().ns / 1_000_000)
             let side = a.tasks[slot].side_of(line)
             let events: Vec<capillary.event.Event> = []
             match side {
@@ -285,7 +286,10 @@ priv fn take(mut a: App, w: capillary.link.Word, posts: Vec<std.sync.Channel<cap
             if !start { keep(mut a, slot) }
             changed = name.is_empty()
         }
-        .Tick => changed = true,
+        .Tick => {
+            a.tasks[a.at].talk.at(std.sys.Clock.wall().ns / 1_000_000)
+            changed = true
+        }
         .Clicked { entry } => {
             a.screen.toggle(entry)
             changed = true
@@ -422,7 +426,7 @@ priv fn press(mut a: App, code: u32, mods: u8, mut orders: Vec<capillary.task.Or
             return .Redraw
         }
     }
-    if code == terminal.KEY_F1 { a.screen.help = true }
+    if code == terminal.KEY_F1 || (code == '?' && !ctrl && a.screen.input.is_empty()) { a.screen.help = true }
     else if code == terminal.KEY_F1 + 1 { a.screen.theme = (a.screen.theme + 1) % capillary.theme.NAMES.len() }
     else if code == terminal.KEY_F1 + 2 { open_models(mut a, mut orders) }
     else if code == terminal.KEY_F1 + 3 { open_brief(mut a) }

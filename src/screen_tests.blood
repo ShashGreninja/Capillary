@@ -136,3 +136,41 @@ test "nobody is told to hand over a task when there is only one agent" {
     s.alone = true
     assert !shown(mut s, t, true, 80, 24).contains("Ctrl+T")
 }
+
+test "a thought is open while it goes on and folds when it is over" {
+    let s = Screen.new()
+    let t = capillary.task.Task.new(0, "/w")
+    t.talk.add(capillary.talk.you("go"))
+    t.talk.at(1_000)
+    let _ = t.talk.hear(.Codex, .Thinking { within: "", text: "**Looking around**\n\nThe build file comes first." })
+    t.talk.at(5_000)
+    let text = shown(mut s, t, true, 80, 24)
+    assert text.contains("◌ Thinking · 4 s")
+    assert text.contains("│ The build file comes first.")
+    let _ = t.talk.hear(.Codex, .ThoughtEnd { within: "" })
+    text = shown(mut s, t, true, 80, 24)
+    assert text.contains("· Thought for 4 s  Looking around")
+    assert !text.contains("The build file")
+    s.toggle(1)
+    assert shown(mut s, t, true, 80, 24).contains("│ The build file comes first.")
+    // An agent that thought for a moment and told nothing is not worth a line.
+    t.talk.at(6_000)
+    let _ = t.talk.hear(.Codex, .Thinking { within: "", text: "" })
+    let _ = t.talk.hear(.Codex, .ThoughtEnd { within: "" })
+    assert !shown(mut s, t, true, 80, 24).contains("Thought for 1 s")
+    assert lasted(65_000) == "1 min 5 s"
+}
+
+test "the way to the help page is always in sight" {
+    let s = Screen.new()
+    let t = task()
+    let text = shown(mut s, t, true, 80, 24)
+    assert text.contains("? help")
+    assert text.contains("F3 model and effort")
+    // Something typed makes `?` an ordinary letter.
+    let _ = s.input.insert("why")
+    text = shown(mut s, t, true, 80, 24)
+    assert !text.contains("? help")
+    assert text.contains("F1 help")
+    assert shown(mut s, t, true, 24, 24).contains("F1 help")
+}

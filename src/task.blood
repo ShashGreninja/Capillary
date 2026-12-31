@@ -348,7 +348,6 @@ pub fn Task.hear(mut t: Task, side: capillary.event.Side, e: capillary.event.Eve
         .TurnEnded { end, note } => t.turn_over(side, end, note, mut orders),
         .Trouble { note } => t.talk.add(capillary.talk.note(note)),
         .Answered { request, ok, body } => return t.answered(side, request, ok, body, mut orders),
-        .Thinking => return false,
         _ => {
             if !t.talk.hear(side, t.under_deed(e)) { return false }
             // An agent knows what it did itself.
@@ -370,6 +369,8 @@ priv fn Task.under_deed(t: Task, e: capillary.event.Event) -> capillary.event.Ev
     match e {
         .Text { within, text } => .Text { within: t.deed_of(within), text: text.clone() },
         .TextEnd { within } => .TextEnd { within: t.deed_of(within) },
+        .Thinking { within, text } => .Thinking { within: t.deed_of(within), text: text.clone() },
+        .ThoughtEnd { within } => .ThoughtEnd { within: t.deed_of(within) },
         .Began { act } => {
             let moved = act.clone()
             moved.within = t.deed_of(act.within)
@@ -429,6 +430,8 @@ pub fn Task.hear_loan(mut t: Task, e: capillary.event.Event, mut orders: Vec<Ord
         }
         .Text { text, .. } => { let _ = t.talk.hear(side, .Text { within: t.loan.act.clone(), text: text.clone() }) }
         .TextEnd { .. } => { let _ = t.talk.hear(side, .TextEnd { within: t.loan.act.clone() }) }
+        .Thinking { text, .. } => { let _ = t.talk.hear(side, .Thinking { within: t.loan.act.clone(), text: text.clone() }) }
+        .ThoughtEnd { .. } => { let _ = t.talk.hear(side, .ThoughtEnd { within: t.loan.act.clone() }) }
         .Began { act } => {
             let moved = act.clone()
             moved.within = t.loan.act.clone()

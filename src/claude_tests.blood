@@ -123,3 +123,11 @@ test "choices come back with the question they answer" {
     assert input.field("answers")?.str_or("Which \"colour\"?", "")? == "Red, Blue"
     assert input.field("questions")?.kind()? == .Array
 }
+
+test "thinking is told as it goes" {
+    assert one(r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"parent_tool_use_id":null}"#)?[0] == .Thinking { within: "", text: "" }
+    assert one(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"17 less 8"}},"parent_tool_use_id":null}"#)?[0] == .Thinking { within: "", text: "17 less 8" }
+    // The whole block repeats the pieces, except for helpers, who send no pieces.
+    assert one(r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"17 less 8"}]},"parent_tool_use_id":null}"#)? == [.ThoughtEnd { within: "" }]
+    assert one(r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"x"}]},"parent_tool_use_id":"t1"}"#)? == [.Thinking { within: "t1", text: "x" }, .ThoughtEnd { within: "t1" }]
+}

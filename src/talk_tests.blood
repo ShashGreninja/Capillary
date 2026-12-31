@@ -49,3 +49,45 @@ test "cutting never splits a character" {
     assert shorten("ab漢字", 3) == "ab\n…"
     assert shorten("ab", 3) == "ab"
 }
+
+test "a thought is timed, and ends when the agent speaks or acts" {
+    let t = Talk.new()
+    t.at(1_000)
+    assert t.hear(.Claude, .Thinking { within: "", text: "" })
+    t.at(3_000)
+    let _ = t.hear(.Claude, .Thinking { within: "", text: "Look " })
+    let _ = t.hear(.Claude, .Thinking { within: "", text: "first." })
+    t.at(5_500)
+    let _ = t.hear(.Claude, .Text { within: "", text: "Done." })
+    assert t.entries.len() == 2
+    assert t.entries[0].kind == .Thought
+    assert t.entries[0].text == "Look first."
+    assert t.entries[0].state == .Well
+    assert t.entries[0].took == 4_500
+    assert t.entries[1].kind == .Reply
+    // Nothing is left to end.
+    assert !t.hear(.Claude, .ThoughtEnd { within: "" })
+}
+
+test "a stopped turn ends the thought, and time only redraws what still goes on" {
+    let t = Talk.new()
+    t.at(1_000)
+    let _ = t.hear(.Codex, .Thinking { within: "", text: "a" })
+    let rev = t.revs[0]
+    t.at(1_400)
+    assert t.revs[0] == rev
+    t.at(2_100)
+    assert t.revs[0] == rev + 1
+    t.settle(.Codex)
+    assert t.entries[0].state == .Well
+    let after = t.revs[0]
+    t.at(9_000)
+    assert t.revs[0] == after
+}
+
+test "conversations saved before thoughts were kept still open" {
+    let old = r#"[{"kind":"Reply","side":"Claude","text":"hi","within":"","act":{"id":"","within":"","verb":"","target":"","detail":""},"state":"Well"}]"#
+    let list = std.json.decode<Vec<Entry>>(old)?
+    assert list[0].text == "hi"
+    assert list[0].took == 0
+}

@@ -8,6 +8,8 @@ pub enum State { Going, Well, Badly, Stopped }
 pub enum Kind {
     You,
     Reply,
+    /// What an agent told of its thinking.
+    Thought,
     /// Something an agent did.
     Deed,
     /// Something Capillary itself has to say.
@@ -17,7 +19,7 @@ pub enum Kind {
 }
 
 /// `text` is the words, or what a deed gave back. `within` names the deed of the helper that spoke.
-/// `state` is `Going` while more may come.
+/// `state` is `Going` while more may come. A thought began at `begun` and took `took`, in milliseconds.
 @derive(Eq, Show, std.Json)
 pub struct Entry {
     kind: Kind
@@ -26,6 +28,8 @@ pub struct Entry {
     within: str = ""
     act: capillary.event.Act = capillary.event.Act { id: "", verb: "", target: "" }
     state: State = .Well
+    begun: i64 = 0
+    took: i64 = 0
 }
 
 pub fn you(text: str) -> Entry { .{ kind: .You, text: text.clone() } }
@@ -33,7 +37,8 @@ pub fn you(text: str) -> Entry { .{ kind: .You, text: text.clone() } }
 pub fn note(text: str) -> Entry { .{ kind: .Note, text: text.clone() } }
 
 /// `rev` grows with every change to the entry of the same position, so the screen knows what to lay out again.
-pub struct Talk { entries: Vec<Entry>, revs: Vec<u64> }
+/// `clock` is the time in milliseconds, as last told.
+pub struct Talk { entries: Vec<Entry>, revs: Vec<u64>, clock: i64 = 0 }
 
 /// Output kept for one deed. The agent has seen all of it; the reader can open this much.
 pub const KEPT: u64 = 64 * 1024
@@ -50,11 +55,49 @@ pub fn Talk.add(mut t: Talk, move e: Entry) {
     t.revs.push(0)
 }
 
+/// Tells the time. A thought still going on is shown with how long it takes.
+pub fn Talk.at(mut t: Talk, now: i64) {
+    let was = t.clock
+    t.clock = now
+    let i = t.entries.len()
+    while i > 0 {
+        i -= 1
+        if t.entries[i].kind == .You { return }
+        if t.entries[i].kind != .Thought || t.entries[i].state != .Going { continue }
+        let begun = t.entries[i].begun
+        if (now - begun) / 1000 != (was - begun) / 1000 { t.revs[i] += 1 }
+    }
+}
+
+priv fn Talk.end_thought(mut t: Talk, i: u64) {
+    t.entries[i].state = .Well
+    t.entries[i].took = std.num.max(t.clock - t.entries[i].begun, 0)
+    t.revs[i] += 1
+}
+
 /// Takes in one event from `side`. False when it changes nothing here.
 pub fn Talk.hear(mut t: Talk, side: capillary.event.Side, e: capillary.event.Event) -> bool {
+    // Whoever speaks or acts has stopped thinking.
+    let over = match e { .Text { within, .. } => Option<str>.Some(within.clone()), .Began { act } => Option<str>.Some(act.within.clone()), _ => Option<str>.None }
+    if over is .Some(within) { if t.open(.Thought, side, within) is .Some(i) { t.end_thought(i) } }
     match e {
+        .Thinking { within, text } => {
+            if t.open(.Thought, side, within) is .Some(i) {
+                if t.entries[i].text.len() < KEPT { t.entries[i].text.push(text) }
+                t.revs[i] += 1
+            } else {
+                let begun = t.clock
+                t.add(.{ kind: .Thought, side, within: within.clone(), text: text.clone(), state: .Going, begun })
+            }
+            true
+        }
+        .ThoughtEnd { within } => {
+            let .Some(i) = t.open(.Thought, side, within) else { return false }
+            t.end_thought(i)
+            true
+        }
         .Text { within, text } => {
-            if t.open_reply(side, within) is .Some(i) {
+            if t.open(.Reply, side, within) is .Some(i) {
                 t.entries[i].text.push(text)
                 t.revs[i] += 1
             } else {
@@ -63,7 +106,7 @@ pub fn Talk.hear(mut t: Talk, side: capillary.event.Side, e: capillary.event.Eve
             true
         }
         .TextEnd { within } => {
-            let .Some(i) = t.open_reply(side, within) else { return false }
+            let .Some(i) = t.open(.Reply, side, within) else { return false }
             t.entries[i].state = .Well
             t.revs[i] += 1
             true
@@ -94,18 +137,23 @@ pub fn Talk.hear(mut t: Talk, side: capillary.event.Side, e: capillary.event.Eve
 pub fn Talk.settle(mut t: Talk, side: capillary.event.Side) {
     for i in 0..t.entries.len() {
         if t.entries[i].state != .Going || t.entries[i].side != side { continue }
+        if t.entries[i].kind == .Thought {
+            t.end_thought(i)
+            continue
+        }
         t.entries[i].state = if t.entries[i].kind == .Reply { .Well } else { .Stopped }
         t.revs[i] += 1
     }
 }
 
-priv fn Talk.open_reply(t: Talk, side: capillary.event.Side, within: str) -> Option<u64> {
+/// The reply or thought that `side` has begun and not ended.
+priv fn Talk.open(t: Talk, kind: Kind, side: capillary.event.Side, within: str) -> Option<u64> {
     let i = t.entries.len()
     while i > 0 {
         i -= 1
         let e = t.entries.get_view(i) ?? return .None
         if e.kind == .You { return .None }
-        if e.kind == .Reply && e.state == .Going && e.side == side && e.within == within { return .Some(i) }
+        if e.kind == kind && e.state == .Going && e.side == side && e.within == within { return .Some(i) }
     }
     .None
 }
