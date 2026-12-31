@@ -81,6 +81,29 @@ Then, in the folder you want to work in:
 capillary
 ```
 
+### Try it on Windows, with WSL2
+
+**Not tested yet.** WSL2 runs a real Linux, so it should work as on Ubuntu. If you try it, please
+[say how it went](https://github.com/ShashGreninja/Capillary/issues). You need WSL2 with Ubuntu 24.04 or newer; the Clang that
+Ubuntu 22.04 brings is too old for Blood. In PowerShell, `wsl -l -v` shows whether you have version 2.
+
+Do everything inside the Ubuntu terminal:
+
+```sh
+sudo apt update && sudo apt install git curl clang lld
+curl -fsSL https://blood-lang.org/install.sh | sh        # Blood
+export PATH="$HOME/.blood/bin:$PATH"
+git clone https://github.com/ShashGreninja/Capillary && cd Capillary
+./build.sh
+./install.sh
+```
+
+Install Claude Code, Codex or both inside Ubuntu too, and sign in there. Copies installed in Windows are not enough. Then open a new
+terminal, go to your project and run `capillary`.
+
+- Keep projects in your Linux home folder, such as `~/projects`. Files under `/mnt/c` are much slower to reach.
+- If Shift+Enter sends your message instead of starting a new line, use Ctrl+J.
+
 ## Keys
 
 **?** shows this list inside Capillary. **F3** chooses the model and how hard it thinks.
@@ -131,7 +154,7 @@ works the same. This is not legal advice, and either company can change its term
 - Reaching a plan's limit is tested with recorded messages, not with a plan that really ran out.
 - Lent MCP servers are tested in both directions with a small server of our own. Servers reached over the network,
   and those with a login, have not been tried.
-- macOS has not been tried. Windows is not supported.
+- Only Fedora has been tried. macOS and [WSL2](#try-it-on-windows-with-wsl2) have not, and Windows without WSL is not supported.
 - Tested with Claude Code 2.1.358 and Codex 0.180.0. Codex calls its interface experimental, so an update may
   break something here.
 
