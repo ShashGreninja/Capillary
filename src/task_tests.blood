@@ -1,0 +1,169 @@
+namespace capillary.task
+
+priv fn said(orders: Vec<Order>) -> str {
+    let s = ""
+    for o in orders { if o is .Say { text, .. } { s.push(text) } }
+    s
+}
+
+priv fn hear_all(mut t: Task, side: capillary.event.Side, events: Vec<capillary.event.Event>) -> Vec<Order> {
+    let orders: Vec<Order> = []
+    for e in events { let _ = t.hear(side, e, mut orders) }
+    orders
+}
+
+/// A task on which Claude has finished one turn.
+priv fn worked() -> Task {
+    let t = Task.new(1, "/w")
+    let orders: Vec<Order> = []
+    t.say("add a flag", "", mut orders)
+    let _ = hear_all(mut t, .Claude, [
+        .Ready { session: "s1", model: "opus" }, .TurnStarted { id: "" }, .Text { within: "", text: "I added it." }, .TextEnd { within: "" },
+        .TurnEnded { end: .Finished, note: "" },
+    ])
+    t
+}
+
+test "the first words start the program, and later ones do not" {
+    let t = Task.new(1, "/w")
+    let orders: Vec<Order> = []
+    t.say("add a flag\nplease", "", mut orders)
+    assert orders.len() == 2
+    let .Start { job } = orders[0] else { assert false; return }
+    assert job.program == "claude"
+    assert job.line == 2
+    assert t.title == "add a flag"
+    assert t.busy()
+    let more: Vec<Order> = []
+    t.say("and a test", "", mut more)
+    assert more.len() == 1
+    assert !said(more).contains("handoff")
+}
+
+test "switching tells the other agent what it missed, once" {
+    let t = worked()
+    let orders: Vec<Order> = []
+    t.switch(mut orders)
+    assert orders.len() == 0
+    assert t.behind()
+    t.say("now document it", "+flag", mut orders)
+    let .Start { job } = orders[0] else { assert false; return }
+    assert job.program == "codex"
+    // Codex cannot be spoken to before its conversation is open.
+    assert orders.len() == 1
+    let sent = said(hear_all(mut t, .Codex, [.Ready { session: "th1", model: "gpt" }]))
+    assert sent.contains("User: add a flag")
+    assert sent.contains("I added it.")
+    assert sent.contains("+flag")
+    assert sent.contains("now document it")
+    let _ = hear_all(mut t, .Codex, [.TurnStarted { id: "u1" }, .Text { within: "", text: "Documented." }, .TurnEnded { end: .Finished, note: "" }])
+    let more: Vec<Order> = []
+    t.say("thanks", "", mut more)
+    assert !said(more).contains("handoff")
+}
+
+test "going back tells only what happened since" {
+    let t = worked()
+    let orders: Vec<Order> = []
+    t.switch(mut orders)
+    t.say("now document it", "", mut orders)
+    let _ = hear_all(mut t, .Codex, [.Ready { session: "th1", model: "gpt" }, .TurnStarted { id: "u1" }, .Text { within: "", text: "Documented." }, .TurnEnded { end: .Finished, note: "" }])
+    let back: Vec<Order> = []
+    t.switch(mut back)
+    t.say("check it", "", mut back)
+    let sent = said(back)
+    assert sent.contains("Codex: Documented.")
+    assert sent.contains("User: now document it")
+    assert !sent.contains("add a flag")
+}
+
+test "a spent plan offers the other agent, and only the user takes it up" {
+    let t = worked()
+    let orders: Vec<Order> = []
+    t.say("more", "", mut orders)
+    let after = hear_all(mut t, .Claude, [.TurnEnded { end: .LimitReached, note: "Resets 2pm." }])
+    assert t.offer
+    assert after.len() == 0
+    assert t.side == .Claude
+    let taken: Vec<Order> = []
+    t.take_over("", mut taken)
+    assert t.side == .Codex
+    assert !t.offer
+    let sent = said(hear_all(mut t, .Codex, [.Ready { session: "th1", model: "gpt" }]))
+    assert sent.contains("Continue the task")
+    assert sent.contains("User: more")
+}
+
+test "words sent into a Codex turn steer it, and are kept if they cannot" {
+    let t = Task.new(0, "/w")
+    t.side = .Codex
+    let orders: Vec<Order> = []
+    t.say("go", "", mut orders)
+    let _ = hear_all(mut t, .Codex, [.Ready { session: "th1", model: "gpt" }, .TurnStarted { id: "u1" }])
+    let steer: Vec<Order> = []
+    t.say("also this", "", mut steer)
+    assert said(steer).contains("turn/steer")
+    assert t.codex.steering.len() == 1
+    let refused = hear_all(mut t, .Codex, [.Answered { request: t.codex.steering[0].0.clone(), ok: false, body: "not steerable" }])
+    assert refused.len() == 0
+    let next = hear_all(mut t, .Codex, [.TurnEnded { end: .Finished, note: "" }])
+    assert said(next).contains("turn/start")
+    assert said(next).contains("also this")
+}
+
+priv fn edit(token: str) -> capillary.event.Event { .Asks { ask: .{ token: token.clone(), act: "a", verb: "Edit", target: "/w/x", input: "{}" } } }
+
+test "an answer for the session covers the next edit but not a command" {
+    let t = worked()
+    assert hear_all(mut t, .Claude, [edit("r1")]).len() == 0
+    assert t.questions.len() == 1
+    let orders: Vec<Order> = []
+    t.answer(0, .Always, "", mut orders)
+    assert said(orders).contains("allow")
+    assert said(hear_all(mut t, .Claude, [edit("r2")])).contains("allow")
+    assert t.questions.len() == 0
+    assert hear_all(mut t, .Claude, [.Asks { ask: .{ token: "r3", act: "b", verb: "Run", target: "rm x", input: "{}" } }]).len() == 0
+    assert t.questions.len() == 1
+}
+
+test "read only refuses changes by itself, even trusted ones" {
+    let t = worked()
+    t.trusted.push("edits")
+    let orders: Vec<Order> = []
+    t.set_mode(.ReadOnly, mut orders)
+    assert said(orders).contains("manual")
+    let sent = said(hear_all(mut t, .Claude, [edit("r1")]))
+    assert sent.contains("deny")
+    assert !sent.contains("allow")
+}
+
+test "requests Capillary does not know are refused, not left hanging" {
+    let t = Task.new(0, "/w")
+    let sent = said(hear_all(mut t, .Codex, [.Asks { ask: .{ token: "5", act: "", verb: "", target: "item/new" } }]))
+    assert sent.contains("\"id\":5,\"error\"")
+    assert t.questions.len() == 0
+}
+
+test "a program that dies ends its turn, and the next words bring it back" {
+    let t = worked()
+    let orders: Vec<Order> = []
+    t.say("more", "", mut orders)
+    t.lost(.Claude, "claude stopped unexpectedly.")
+    assert !t.busy()
+    let again: Vec<Order> = []
+    t.say("go on", "", mut again)
+    let .Start { job } = again[0] else { assert false; return }
+    assert job.args.contains("--resume")
+    assert job.args.contains("s1")
+}
+
+test "stopping only speaks to an agent that works" {
+    let t = worked()
+    let orders: Vec<Order> = []
+    t.stop(mut orders)
+    assert orders.len() == 0
+    t.say("more", "", mut orders)
+    let stop: Vec<Order> = []
+    t.stop(mut stop)
+    assert said(stop).contains("interrupt")
+}

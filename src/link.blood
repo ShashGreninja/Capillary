@@ -6,6 +6,7 @@ namespace capillary.link
 pub const LINES: u64 = 16
 
 /// A program to start. What it says is reported under `line`.
+@derive(Eq, Show)
 pub struct Job { line: u64, program: str, args: Vec<str>, cwd: str, first: str }
 
 /// Something for a running program: a line to say to it, or the wish that it ends.

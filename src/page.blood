@@ -1,0 +1,257 @@
+/// Lays text out as styled lines that fit a width. Nothing here draws; the screen does that.
+/// All text from an agent passes through here, and leaves without terminal control codes.
+namespace capillary.page
+
+/// What a piece of text is, from which the theme picks its colour.
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Quiet, Accent, Code, Added, Removed }
+
+@derive(Copy, Eq, Show)
+pub struct Look { ink: Ink = .Plain, bold: bool = false, italic: bool = false, link: bool = false }
+
+@derive(Eq, Show)
+pub struct Run { text: str, look: Look }
+
+@derive(Eq, Show)
+pub struct Line { runs: Vec<Run> }
+
+pub fn Line.plain(l: Line) -> str {
+    let s = ""
+    for r in l.runs { s.push(r.text) }
+    s
+}
+
+/// Text still to be broken into lines, with the looks of its parts. `ends[i]` is where part `i` stops.
+priv struct Flow { text: str, ends: Vec<u64>, looks: Vec<Look> }
+
+priv fn Flow.new() -> Flow { .{ text: "", ends: [], looks: [] } }
+
+priv fn Flow.add(mut f: Flow, text: str, look: Look) {
+    if text.is_empty() { return }
+    f.text.push(text)
+    f.ends.push(f.text.len())
+    f.looks.push(look)
+}
+
+/// The parts of `f` between two places, as runs.
+priv fn Flow.cut(f: Flow, from: u64, to: u64, mut runs: Vec<Run>) {
+    let start: u64 = 0
+    for i in 0..f.ends.len() {
+        let a = std.num.max(start, from)
+        let b = std.num.min(f.ends[i], to)
+        if a < b { runs.push(.{ text: f.text[a..b].clone(), look: f.looks[i] }) }
+        start = f.ends[i]
+        if start >= to { return }
+    }
+}
+
+/// Breaks `f` into lines. The first begins with `head`, the others with `rest`.
+priv fn Flow.wrap(f: Flow, width: u64, head: Vec<Run>, rest: Vec<Run>, mut out: Vec<Line>) {
+    let at: u64 = 0
+    let n = f.text.len()
+    let first = true
+    while first || at < n {
+        let runs = if first { head.clone() } else { rest.clone() }
+        let used: u64 = 0
+        for r in runs { used += r.text.str_width() }
+        let room = if width > used + 8 { width - used } else { 8 }
+        if at < n {
+            let stop = f.text.find_from("\n", at) ?? n
+            let b = ui.tokens.wrap_break(f.text, at, stop, room)
+            f.cut(at, b.end, mut runs)
+            at = if b.next >= stop && stop < n { stop + 1 } else { std.num.max(b.next, at + 1) }
+        }
+        out.push(.{ runs })
+        first = false
+    }
+}
+
+/// Plain text, for messages and output.
+pub fn text(s: str, width: u64, look: Look, margin: str, mut out: Vec<Line>) {
+    let f = Flow.new()
+    f.add(clean(s), look)
+    let edge: Vec<Run> = if margin.is_empty() { [] } else { [Run { text: margin.clone(), look: .{ ink: .Quiet } }] }
+    f.wrap(width, edge, edge, mut out)
+}
+
+/// A change to a file: added and removed lines in their own colours.
+pub fn diff(s: str, width: u64, margin: str, mut out: Vec<Line>) {
+    for l in clean(s).lines() {
+        let ink: Ink = if l.starts_with("+") { .Added } else if l.starts_with("-") { .Removed } else if l.starts_with("@@") { .Quiet } else { .Plain }
+        text(l, width, .{ ink }, margin, mut out)
+    }
+}
+
+/// Without control codes, and with tabs as spaces so that widths come out right.
+pub fn clean(s: str) -> str {
+    let spaced = if s.contains("\t") { s.replace("\t", "    ") } else { s.clone() }
+    if !terminal.has_term_hazard(spaced) { return spaced }
+    let out = ""
+    let first = true
+    for l in spaced.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        out.push(terminal.sanitize(l))
+    }
+    out
+}
+
+/// Where the next block goes: inside which quotes and lists.
+priv struct Place { margins: Vec<str>, bullet: str, tight: bool }
+
+priv fn Place.edges(p: Place) -> (Vec<Run>, Vec<Run>) {
+    let quiet: Look = .{ ink: .Quiet }
+    let whole = ""
+    for m in p.margins { whole.push(m) }
+    if p.bullet.is_empty() {
+        if whole.is_empty() { return ([], []) }
+        return ([Run { text: whole.clone(), look: quiet }], [Run { text: whole, look: quiet }])
+    }
+    // The bullet stands in the last margin.
+    let before = ""
+    for i in 0..p.margins.len() - 1 { before.push(p.margins[i]) }
+    let head: Vec<Run> = [Run { text: "$before${p.bullet}", look: quiet }]
+    (head, [Run { text: whole, look: quiet }])
+}
+
+/// A reply. Unfinished Markdown is fine: this runs again for every piece that arrives.
+pub fn markdown(src: str, width: u64, mut out: Vec<Line>) {
+    let p: Place = .{ margins: [], bullet: "", tight: false }
+    let from = out.len()
+    md.parse_events(clean(src), .Gfm) { batch, inlines =>
+        for i in 0..batch.events.len() {
+            block(batch, i, mut inlines, width, mut p, from, mut out)
+        }
+    }
+}
+
+priv fn gap(p: Place, from: u64, mut out: Vec<Line>) {
+    if out.len() == from || p.tight { return }
+    let whole = ""
+    for m in p.margins { whole.push(m) }
+    let trimmed = whole.trim()
+    out.push(.{ runs: if trimmed.is_empty() { [] } else { [Run { text: whole, look: .{ ink: .Quiet } }] } })
+}
+
+priv fn block(batch: md.Batch, i: u64, mut inlines: md.Inlines, width: u64, mut p: Place, from: u64, mut out: Vec<Line>) {
+    match batch.events[i] {
+        .Quote { count } => {
+            gap(p, from, mut out)
+            p.tight = true
+            for _ in 0..count { p.margins.push("│ ") }
+        }
+        .EndQuote { count } => {
+            for _ in 0..count { let _ = p.margins.pop() ?? "" }
+            p.tight = false
+        }
+        .Item { kind, position, task } => {
+            let opening = position is .First { .. }
+            if opening && p.margins.len() == 0 { p.tight = false }
+            if opening && !p.tight { gap(p, from, mut out) }
+            p.tight = true
+            let mark = match task { .Unchecked => "☐ ", .Checked => "☑ ", .None => match kind { .Bullet => "• ", .Ordered { start } => "$start. " } }
+            let pad = ""
+            for _ in 0..mark.str_width() { pad.push(" ") }
+            p.margins.push(pad)
+            p.bullet = mark
+        }
+        .EndItem => {
+            let _ = p.margins.pop() ?? ""
+            p.bullet = ""
+        }
+        .EndList { .. } => p.tight = p.margins.len() > 0,
+        .Heading { text: span, .. } => {
+            gap(p, from, mut out)
+            flow(span.slice(batch.text), .{ ink: .Accent, bold: true }, width, mut inlines, mut p, mut out)
+        }
+        .Para { text: span, .. } => {
+            if p.bullet.is_empty() { gap(p, from, mut out) }
+            flow(span.slice(batch.text), .{}, width, mut inlines, mut p, mut out)
+        }
+        .Rule => {
+            gap(p, from, mut out)
+            let bar = ""
+            for _ in 0..std.num.min(width, 24) { bar.push("─") }
+            out.push(.{ runs: [Run { text: bar, look: .{ ink: .Quiet } }] })
+        }
+        .Code { text: span, .. } | .Raw { text: span } => {
+            if p.bullet.is_empty() { gap(p, from, mut out) }
+            let code = std.text.from_utf8_slice(span.slice(batch.text)) ?? ""
+            let body = if code.ends_with("\n") { code[0..code.len() - 1].clone() } else { code.clone() }
+            let f = Flow.new()
+            f.add(body, .{ ink: .Code })
+            let (head, rest) = p.edges()
+            head.push(.{ text: "  ", look: .{ ink: .Code } })
+            rest.push(.{ text: "  ", look: .{ ink: .Code } })
+            f.wrap(width, head, rest, mut out)
+            p.bullet = ""
+        }
+        .Table { text: span, .. } => {
+            gap(p, from, mut out)
+            table(std.text.from_utf8_slice(span.slice(batch.text)) ?? "", width, mut out)
+        }
+    }
+}
+
+priv fn flow(src: [u8], base: Look, width: u64, mut inlines: md.Inlines, mut p: Place, mut out: Vec<Line>) {
+    let f = Flow.new()
+    let look = base
+    inlines.parse(src) { part =>
+        match part {
+            .Text { text: t } | .Html { text: t } => f.add(std.text.from_utf8_slice(t) ?? "", look),
+            .Code { text: t } => f.add(std.text.from_utf8_slice(t) ?? "", .{ ink: .Code, ..look }),
+            .Autolink { text: t, .. } => f.add(std.text.from_utf8_slice(t) ?? "", .{ link: true, ..look }),
+            .Open { tag } => match tag { .Strong => look.bold = true, .Em => look.italic = true, .Del => look.ink = .Quiet },
+            .Close { tag } => match tag { .Strong => look.bold = base.bold, .Em => look.italic = base.italic, .Del => look.ink = base.ink },
+            .Link { .. } | .Image { .. } => look.link = true,
+            .EndLink | .EndImage => look.link = false,
+            .Break { kind } => f.add(if kind == .Hard { "\n" } else { " " }, look),
+        }
+    }
+    let (head, rest) = p.edges()
+    f.wrap(width, head, rest, mut out)
+    p.bullet = ""
+}
+
+/// Columns as wide as their widest cell, cut short together when the table does not fit.
+priv fn table(src: str, width: u64, mut out: Vec<Line>) {
+    let rows: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    let at: u64 = 0
+    for l in src.lines() {
+        at += 1
+        if at == 2 || l.trim().is_empty() { continue }
+        let bytes = std.bytes.of_str(l)
+        let spans: Vec<md.Span> = []
+        md.split_table_row(bytes.view_of(), mut spans)
+        let cells: Vec<str> = []
+        for i in 0..spans.len() {
+            let cell = (std.text.from_utf8_slice(spans[i].slice(bytes.view_of())) ?? "").trim()
+            let w = cell.str_width()
+            if i < widths.len() { widths[i] = std.num.max(widths[i], w) } else { widths.push(w) }
+            cells.push(cell)
+        }
+        rows.push(cells)
+    }
+    if widths.len() == 0 { return }
+    let room = if width > widths.len() * 2 { width - widths.len() * 2 } else { 1 }
+    let most = room
+    while total(widths, most) > room && most > 4 { most -= 1 }
+    for r in 0..rows.len() {
+        let runs: Vec<Run> = []
+        for i in 0..rows[r].len() {
+            let w = std.num.min(widths[i], most)
+            let cell = ui.tokens.fit(rows[r][i], w, .Right)
+            let pad = ""
+            for _ in cell.str_width()..w + 2 { pad.push(" ") }
+            runs.push(.{ text: "$cell$pad", look: .{ bold: r == 0 } })
+        }
+        out.push(.{ runs })
+    }
+}
+
+priv fn total(widths: Vec<u64>, most: u64) -> u64 {
+    let sum: u64 = 0
+    for w in widths { sum += std.num.min(w, most) }
+    sum
+}

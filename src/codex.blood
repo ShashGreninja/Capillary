@@ -206,12 +206,18 @@ pub fn open(id: u64, s: Start) -> str {
 priv fn input(text: str) -> str { "\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)},\"text_elements\":[]}]" }
 
 /// What this and later turns run on. Empty strings change nothing.
-pub struct Choice { model: str = "", effort: str = "" }
+pub struct Choice { model: str = "", effort: str = "", sandbox: str = "", approval: str = "" }
 
 pub fn say(id: u64, thread: str, text: str, c: Choice = Choice {}) -> str {
     let p = "{\"threadId\":${std.json.encode(thread)},${input(text)}"
     if !c.model.is_empty() { p.push(",\"model\":${std.json.encode(c.model)}") }
     if !c.effort.is_empty() { p.push(",\"effort\":${std.json.encode(c.effort)}") }
+    if !c.approval.is_empty() { p.push(",\"approvalPolicy\":\"${c.approval}\"") }
+    match c.sandbox {
+        "read-only" => p.push(",\"sandboxPolicy\":{\"type\":\"readOnly\"}"),
+        "workspace-write" => p.push(",\"sandboxPolicy\":{\"type\":\"workspaceWrite\"}"),
+        _ => {}
+    }
     p.push("}")
     call(id, "turn/start", p)
 }

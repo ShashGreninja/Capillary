@@ -1,0 +1,35 @@
+namespace capillary.handoff
+
+priv fn story() -> Vec<capillary.talk.Entry> {
+    [
+        capillary.talk.you("add a flag"),
+        .{ kind: .Reply, text: "I will edit main." },
+        .{ kind: .Deed, act: .{ id: "1", verb: "Edit", target: "main.c" }, text: "edited" },
+        .{ kind: .Deed, act: .{ id: "2", verb: "Run", target: "make" }, state: .Badly, text: "error: x undeclared" },
+        .{ kind: .Reply, within: "h", text: "helper chatter" },
+        capillary.talk.note("You reached a limit"),
+    ]
+}
+
+test "the next agent learns what was asked, done and broken" {
+    let s = write(story(), .Claude, "+int x;", BUDGET)
+    assert s.contains("User: add a flag")
+    assert s.contains("[Edit main.c: done]")
+    assert s.contains("[Run make: failed]\nerror: x undeclared")
+    assert s.contains("+int x;")
+    assert s.contains("Claude, another coding agent")
+    assert !s.contains("edited\n")
+    assert !s.contains("helper chatter")
+    assert !s.contains("reached a limit")
+}
+
+test "the user's words outlast everything else" {
+    let entries = story()
+    for i in 0..200u64 { entries.push(.{ kind: .Reply, text: "filler number $i goes on for a while" }) }
+    let s = write(entries, .Codex, "", 2000)
+    assert s.len() < 2600
+    assert s.contains("User: add a flag")
+    assert s.contains("filler number 199 ")
+    assert !s.contains("filler number 3 ")
+    assert s.contains("left out")
+}

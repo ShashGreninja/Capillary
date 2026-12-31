@@ -1,0 +1,342 @@
+/// One task: a conversation in a folder that Claude and Codex take turns at. Nothing here runs
+/// anything. Each change says what should be done as `Order`s, and `capillary.main` does it.
+namespace capillary.task
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Mode { ReadOnly, Ask, AutoEdit }
+
+pub fn Mode.title(m: Mode) -> str { match m { .ReadOnly => "Read only", .Ask => "Ask", .AutoEdit => "Auto-edit" } }
+
+pub fn Mode.next(m: Mode) -> Mode { match m { .ReadOnly => .Ask, .Ask => .AutoEdit, .AutoEdit => .ReadOnly } }
+
+/// Claude's and Codex's own settings that come nearest to a mode. They are close, not the same:
+/// Claude also follows the user's own rules, and Codex shuts commands in a sandbox.
+priv fn Mode.claude(m: Mode) -> str { match m { .ReadOnly | .Ask => "manual", .AutoEdit => "acceptEdits" } }
+
+priv fn Mode.codex(m: Mode) -> (str, str) {
+    match m {
+        .ReadOnly => ("read-only", "never"),
+        .Ask => ("read-only", "on-request"),
+        .AutoEdit => ("workspace-write", "on-request"),
+    }
+}
+
+@derive(Eq, Show)
+pub enum Order {
+    Start { job: capillary.link.Job },
+    Say { line: u64, text: str },
+    Hang { line: u64 },
+}
+
+/// One agent's side of the task. `session` resumes its own memory of it, and `told` is how many
+/// entries of the conversation that memory covers.
+pub struct Half {
+    session: str = ""
+    model: str = ""
+    effort: str = ""
+    told: u64 = 0
+    live: bool = false
+    ready: bool = false
+    busy: bool = false
+    turn: str = ""
+    allowances: Vec<capillary.event.Allowance> = []
+    /// Words that wait: for the program to be ready, or for a turn that cannot be steered to end.
+    waiting: Vec<str> = []
+    /// Words sent into a running turn, by the number of their request, until they are accepted.
+    steering: Vec<(str, str)> = []
+    asked: u64 = 10
+}
+
+pub struct Question { side: capillary.event.Side, ask: capillary.event.Ask }
+
+pub struct Task {
+    /// The task's place in the list, from which its programs' lines follow.
+    slot: u64
+    folder: str
+    title: str = ""
+    side: capillary.event.Side = .Claude
+    mode: Mode = .Ask
+    claude: Half = Half {}
+    codex: Half = Half {}
+    talk: capillary.talk.Talk
+    questions: Vec<Question> = []
+    /// Set when a plan ran out: the other agent can take over with one key.
+    offer: bool = false
+    /// What the user has allowed for the rest of the session.
+    trusted: Vec<str> = []
+}
+
+pub fn Task.new(slot: u64, folder: str) -> Task { .{ slot, folder: folder.clone(), talk: capillary.talk.Talk.new() } }
+
+pub fn line_of(slot: u64, side: capillary.event.Side) -> u64 { slot * 2 + (if side == .Claude { 0u64 } else { 1 }) }
+
+pub fn side_of(line: u64) -> capillary.event.Side { if line % 2 == 0 { .Claude } else { .Codex } }
+
+pub fn Task.half(t: Task, side: capillary.event.Side) -> view Half from { t } {
+    if side == .Claude { t.claude } else { t.codex }
+}
+
+pub fn Task.busy(t: Task) -> bool { t.claude.busy || t.codex.busy }
+
+/// Whether the active agent has missed something, so that the next words need a handoff.
+pub fn Task.behind(t: Task) -> bool {
+    let told = t.half(t.side).told
+    for i in told..t.talk.entries.len() {
+        let kind = t.talk.entries[i].kind
+        if kind == .You || kind == .Reply || kind == .Deed { return true }
+    }
+    false
+}
+
+/// Says `text` to the active agent, starting it if needed. `changes` is the project's diff, which
+/// only matters when `behind`.
+pub fn Task.say(mut t: Task, text: str, changes: str, mut orders: Vec<Order>) {
+    let side = t.side
+    let whole = if t.behind() {
+        let told = t.half(side).told
+        let brief = capillary.handoff.write(t.talk.entries.view_of()[told..t.talk.entries.len()], side.other(), changes, capillary.handoff.BUDGET)
+        "$brief$text"
+    } else { text.clone() }
+    if t.title.is_empty() { t.title = first_line(text) }
+    t.offer = false
+    t.talk.add(capillary.talk.you(text))
+    let entries = t.talk.entries.len()
+    match side { .Claude => t.claude.told = entries, .Codex => t.codex.told = entries }
+    t.wake(side, mut orders)
+    match side {
+        .Claude => {
+            orders.push(.Say { line: line_of(t.slot, .Claude), text: capillary.claude.say(whole) })
+            t.claude.busy = true
+        }
+        .Codex => t.tell_codex(whole, mut orders),
+    }
+}
+
+priv fn first_line(text: str) -> str {
+    let line = text.trim().split("\n")[0].clone()
+    ui.tokens.fit(line, 60, .Right)
+}
+
+/// Starts `side`'s program unless it runs already.
+priv fn Task.wake(mut t: Task, side: capillary.event.Side, mut orders: Vec<Order>) {
+    if t.half(side).live { return }
+    let line = line_of(t.slot, side)
+    match side {
+        .Claude => {
+            let args = capillary.claude.arguments(.{
+                mode: t.mode.claude(), model: t.claude.model.clone(), effort: t.claude.effort.clone(), resume: t.claude.session.clone(),
+            })
+            orders.push(.Start { job: .{ line, program: "claude", args, cwd: t.folder.clone(), first: capillary.claude.hello("hello") } })
+            t.claude.live = true
+        }
+        .Codex => {
+            let (sandbox, approval) = t.mode.codex()
+            let first = capillary.codex.hello(1)
+            first.push(capillary.codex.open(2, .{ cwd: t.folder.clone(), sandbox, approval, model: t.codex.model.clone(), resume: t.codex.session.clone() }))
+            first.push(capillary.codex.usage(3))
+            orders.push(.Start { job: .{ line, program: "codex", args: ["app-server"], cwd: t.folder.clone(), first } })
+            t.codex.live = true
+            t.codex.ready = false
+        }
+    }
+}
+
+priv fn Task.tell_codex(mut t: Task, text: str, mut orders: Vec<Order>) {
+    if !t.codex.ready {
+        t.codex.waiting.push(text.clone())
+        t.codex.busy = true
+        return
+    }
+    let line = line_of(t.slot, .Codex)
+    t.codex.asked += 1
+    let id = t.codex.asked
+    if t.codex.busy && !t.codex.turn.is_empty() {
+        t.codex.steering.push(("$id", text.clone()))
+        orders.push(.Say { line, text: capillary.codex.steer(id, t.codex.session, t.codex.turn, text) })
+        return
+    }
+    let (sandbox, approval) = t.mode.codex()
+    orders.push(.Say { line, text: capillary.codex.say(id, t.codex.session, text, .{ model: t.codex.model.clone(), effort: t.codex.effort.clone(), sandbox, approval }) })
+    t.codex.busy = true
+}
+
+/// Says everything that has waited, as one message.
+priv fn Task.flush_codex(mut t: Task, mut orders: Vec<Order>) {
+    if t.codex.waiting.len() == 0 { return }
+    let words = std.mem.take(mut t.codex.waiting)
+    t.tell_codex(std.text.join(words, "\n\n"), mut orders)
+}
+
+/// Takes in what an agent reported. False when nothing on the screen changes.
+pub fn Task.hear(mut t: Task, side: capillary.event.Side, e: capillary.event.Event, mut orders: Vec<Order>) -> bool {
+    match e {
+        .Ready { session, model } => {
+            match side {
+                .Claude => {
+                    t.claude.session = session.clone()
+                    t.claude.ready = true
+                    if t.claude.model.is_empty() { t.claude.model = model.clone() }
+                }
+                .Codex => {
+                    t.codex.session = session.clone()
+                    t.codex.ready = true
+                    if t.codex.model.is_empty() { t.codex.model = model.clone() }
+                    t.codex.busy = false
+                    t.flush_codex(mut orders)
+                }
+            }
+        }
+        .TurnStarted { id } => match side {
+            .Claude => t.claude.busy = true,
+            .Codex => {
+                t.codex.busy = true
+                t.codex.turn = id.clone()
+            }
+        },
+        .Usage { allowances } => match side { .Claude => t.claude.allowances = allowances.clone(), .Codex => t.codex.allowances = allowances.clone() },
+        .Asks { ask } => t.consider(side, ask, mut orders),
+        .Unasked { token } => t.questions.retain { q => q.side != side || q.ask.token != token },
+        .TurnEnded { end, note } => t.turn_over(side, end, note, mut orders),
+        .Trouble { note } => t.talk.add(capillary.talk.note(note)),
+        .Answered { request, ok, body } => return t.answered(side, request, ok, body, mut orders),
+        .Thinking => return false,
+        _ => {
+            if !t.talk.hear(side, e) { return false }
+            // An agent knows what it did itself.
+            let entries = t.talk.entries.len()
+            if side == t.side { match side { .Claude => t.claude.told = entries, .Codex => t.codex.told = entries } }
+        }
+    }
+    true
+}
+
+priv fn Task.answered(mut t: Task, side: capillary.event.Side, request: str, ok: bool, body: str, mut orders: Vec<Order>) -> bool {
+    if side == .Claude { return false }
+    let words: Option<str> = .None
+    for s in t.codex.steering { if s.0 == request { words = .Some(s.1.clone()) } }
+    t.codex.steering.retain { s => s.0 != request }
+    if ok { return false }
+    if words is .Some(w) {
+        // The turn could not be steered, or had just ended. The words are not lost: they go next.
+        t.codex.waiting.push(w)
+        if !t.codex.busy { t.flush_codex(mut orders) }
+        return true
+    }
+    if request == "3" { return false }
+    if request == "2" { t.codex.waiting = [] }
+    t.codex.busy = false
+    t.talk.add(capillary.talk.note("Codex: $body"))
+    true
+}
+
+priv fn Task.turn_over(mut t: Task, side: capillary.event.Side, end: capillary.event.End, note: str, mut orders: Vec<Order>) {
+    t.talk.settle(side)
+    t.questions.retain { q => q.side != side }
+    match side {
+        .Claude => t.claude.busy = false,
+        .Codex => {
+            t.codex.busy = false
+            t.codex.turn = ""
+        }
+    }
+    match end {
+        .Finished => {}
+        .Stopped => t.talk.add(capillary.talk.note("Stopped.")),
+        .Failed => t.talk.add(capillary.talk.note(if note.is_empty() { "${side.title()} could not finish this turn." } else { "${side.title()}: $note" })),
+        .LimitReached => {
+            t.talk.add(capillary.talk.note("${side.title()}'s plan limit is reached. $note"))
+            t.offer = side == t.side
+        }
+    }
+    if side == .Codex && end != .LimitReached { t.flush_codex(mut orders) }
+}
+
+/// The program behind `side` is gone. `note` says why, or is empty when that was wanted.
+pub fn Task.lost(mut t: Task, side: capillary.event.Side, note: str) {
+    t.talk.settle(side)
+    t.questions.retain { q => q.side != side }
+    match side {
+        .Claude => {
+            t.claude.live = false
+            t.claude.ready = false
+            t.claude.busy = false
+        }
+        .Codex => {
+            t.codex.live = false
+            t.codex.ready = false
+            t.codex.busy = false
+            t.codex.turn = ""
+            t.codex.waiting = []
+            t.codex.steering = []
+        }
+    }
+    if !note.is_empty() { t.talk.add(capillary.talk.note(note)) }
+}
+
+/// Gives the task to the other agent. It hears what it missed with the next words.
+pub fn Task.switch(mut t: Task, mut orders: Vec<Order>) {
+    if t.half(t.side).busy { t.stop(mut orders) }
+    t.side = t.side.other()
+    t.offer = false
+    if t.talk.entries.len() > 0 { t.talk.add(.{ kind: .Switch, side: t.side }) }
+}
+
+/// Takes up the offer made when a plan ran out.
+pub fn Task.take_over(mut t: Task, changes: str, mut orders: Vec<Order>) {
+    if !t.offer { return }
+    t.switch(mut orders)
+    t.say("Continue the task from where it stopped.", changes, mut orders)
+}
+
+pub fn Task.stop(mut t: Task, mut orders: Vec<Order>) {
+    let line = line_of(t.slot, t.side)
+    match t.side {
+        .Claude => if t.claude.busy { orders.push(.Say { line, text: capillary.claude.stop("stop") }) },
+        .Codex => {
+            t.codex.waiting = []
+            t.codex.asked += 1
+            if t.codex.busy && !t.codex.turn.is_empty() { orders.push(.Say { line, text: capillary.codex.stop(t.codex.asked, t.codex.session, t.codex.turn) }) }
+        }
+    }
+}
+
+/// Codex hears of a new mode with its next turn; Claude at once.
+pub fn Task.set_mode(mut t: Task, mode: Mode, mut orders: Vec<Order>) {
+    t.mode = mode
+    if t.claude.live { orders.push(.Say { line: line_of(t.slot, .Claude), text: capillary.claude.set_mode("mode", mode.claude()) }) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Once, Always, No }
+
+/// Answers a question right away when the mode or an earlier answer settles it. Otherwise it waits for the user.
+priv fn Task.consider(mut t: Task, side: capillary.event.Side, ask: capillary.event.Ask, mut orders: Vec<Order>) {
+    t.questions.push(.{ side, ask: ask.clone() })
+    let changes = ask.verb == "Run" || ask.verb == "Edit" || ask.verb == "Write"
+    if ask.verb.is_empty() {
+        t.talk.add(capillary.talk.note("${side.title()} asked for something Capillary cannot do yet (${ask.target})."))
+        t.answer(t.questions.len() - 1, .No, "", mut orders)
+    } else if t.mode == .ReadOnly && changes {
+        t.answer(t.questions.len() - 1, .No, "The user has chosen read-only mode.", mut orders)
+    } else if t.trusted.contains(trust(ask)) {
+        t.answer(t.questions.len() - 1, .Once, "", mut orders)
+    }
+}
+
+/// What "for this session" covers: every edit, or this one command, or this one tool.
+pub fn trust(ask: capillary.event.Ask) -> str {
+    match ask.verb { "Edit" | "Write" => "edits", "Run" => "run ${ask.target}", _ => "use ${ask.verb}" }
+}
+
+pub fn Task.answer(mut t: Task, at: u64, a: Answer, reason: str, mut orders: Vec<Order>) {
+    if at >= t.questions.len() { return }
+    let q = t.questions.remove(at) catch { _ => return }
+    let text = match (q.side, a) {
+        (.Claude, .No) => capillary.claude.refuse(q.ask, reason),
+        (.Claude, _) => capillary.claude.allow(q.ask),
+        (.Codex, .No) => capillary.codex.refuse(q.ask),
+        (.Codex, _) => capillary.codex.allow(q.ask, a == .Always),
+    }
+    orders.push(.Say { line: line_of(t.slot, q.side), text })
+    if a == .Always && !t.trusted.contains(trust(q.ask)) { t.trusted.push(trust(q.ask)) }
+}

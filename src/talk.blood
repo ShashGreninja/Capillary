@@ -1,0 +1,129 @@
+/// A conversation as the reader sees it, with both agents' parts in one list.
+namespace capillary.talk
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum State { Going, Well, Badly, Stopped }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind {
+    You,
+    Reply,
+    /// Something an agent did.
+    Deed,
+    /// Something Capillary itself has to say.
+    Note,
+    /// From here on, `side` has the task.
+    Switch,
+}
+
+/// `text` is the words, or what a deed gave back. `within` names the deed of the helper that spoke.
+/// `state` is `Going` while more may come.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    kind: Kind
+    side: capillary.event.Side = .Claude
+    text: str = ""
+    within: str = ""
+    act: capillary.event.Act = capillary.event.Act { id: "", verb: "", target: "" }
+    state: State = .Well
+}
+
+pub fn you(text: str) -> Entry { .{ kind: .You, text: text.clone() } }
+
+pub fn note(text: str) -> Entry { .{ kind: .Note, text: text.clone() } }
+
+/// `rev` grows with every change to the entry of the same position, so the screen knows what to lay out again.
+pub struct Talk { entries: Vec<Entry>, revs: Vec<u64> }
+
+/// Output kept for one deed. The agent has seen all of it; the reader can open this much.
+pub const KEPT: u64 = 64 * 1024
+
+pub fn Talk.new() -> Talk { .{ entries: [], revs: [] } }
+
+pub fn Talk.of(move entries: Vec<Entry>) -> Talk {
+    let revs = Vec.filled<u64>(entries.len(), 0)
+    .{ entries, revs }
+}
+
+pub fn Talk.add(mut t: Talk, move e: Entry) {
+    t.entries.push(e)
+    t.revs.push(0)
+}
+
+/// Takes in one event from `side`. False when it changes nothing here.
+pub fn Talk.hear(mut t: Talk, side: capillary.event.Side, e: capillary.event.Event) -> bool {
+    match e {
+        .Text { within, text } => {
+            if t.open_reply(side, within) is .Some(i) {
+                t.entries[i].text.push(text)
+                t.revs[i] += 1
+            } else {
+                t.add(.{ kind: .Reply, side, within: within.clone(), text: text.clone(), state: .Going })
+            }
+            true
+        }
+        .TextEnd { within } => {
+            let .Some(i) = t.open_reply(side, within) else { return false }
+            t.entries[i].state = .Well
+            t.revs[i] += 1
+            true
+        }
+        .Began { act } => {
+            if t.deed(act.id) is .Some(_) { return false }
+            t.add(.{ kind: .Deed, side, within: act.within.clone(), act: act.clone(), state: .Going })
+            true
+        }
+        .Output { act, text } => {
+            let .Some(i) = t.deed(act) else { return false }
+            if t.entries[i].text.len() < KEPT { t.entries[i].text.push(text) }
+            t.revs[i] += 1
+            true
+        }
+        .Done { act, ok, output } => {
+            let .Some(i) = t.deed(act) else { return false }
+            t.entries[i].state = if ok { .Well } else { .Badly }
+            if !output.is_empty() { t.entries[i].text = shorten(output, KEPT) }
+            t.revs[i] += 1
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Ends everything `side` left unfinished, when its turn is over.
+pub fn Talk.settle(mut t: Talk, side: capillary.event.Side) {
+    for i in 0..t.entries.len() {
+        if t.entries[i].state != .Going || t.entries[i].side != side { continue }
+        t.entries[i].state = if t.entries[i].kind == .Reply { .Well } else { .Stopped }
+        t.revs[i] += 1
+    }
+}
+
+priv fn Talk.open_reply(t: Talk, side: capillary.event.Side, within: str) -> Option<u64> {
+    let i = t.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = t.entries.get_view(i) ?? return .None
+        if e.kind == .You { return .None }
+        if e.kind == .Reply && e.state == .Going && e.side == side && e.within == within { return .Some(i) }
+    }
+    .None
+}
+
+/// Looks from the end, where the deeds still going on are.
+priv fn Talk.deed(t: Talk, id: str) -> Option<u64> {
+    let i = t.entries.len()
+    while i > 0 {
+        i -= 1
+        if t.entries[i].kind == .Deed && t.entries[i].act.id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The first `most` bytes of `s`, cut between characters, with a mark when something is missing.
+pub fn shorten(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let cut = s[0..s.floor_char_boundary(most)].clone()
+    cut.push("\n…")
+    cut
+}

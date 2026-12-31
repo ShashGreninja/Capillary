@@ -1,0 +1,51 @@
+namespace capillary.talk
+
+priv fn begun() -> Talk {
+    let t = Talk.new()
+    t.add(you("fix it"))
+    let _ = t.hear(.Claude, .Text { within: "", text: "Look" })
+    let _ = t.hear(.Claude, .Text { within: "", text: "ing" })
+    let _ = t.hear(.Claude, .Began { act: .{ id: "a", verb: "Run", target: "make" } })
+    t
+}
+
+test "pieces join into one reply until it ends" {
+    let t = begun()
+    assert t.entries.len() == 3
+    assert t.entries[1].text == "Looking"
+    let _ = t.hear(.Claude, .TextEnd { within: "" })
+    let _ = t.hear(.Claude, .Text { within: "", text: "Next" })
+    assert t.entries[3].text == "Next"
+}
+
+test "a helper's words stay apart from the agent's" {
+    let t = begun()
+    let _ = t.hear(.Claude, .Text { within: "h", text: "helper" })
+    let _ = t.hear(.Claude, .Text { within: "", text: "!" })
+    assert t.entries[1].text == "Looking!"
+    assert t.entries[3].within == "h"
+}
+
+test "a deed gets its result, and the screen learns of it" {
+    let t = begun()
+    let before = t.revs[2]
+    let _ = t.hear(.Claude, .Done { act: "a", ok: false, output: "no rule" })
+    assert t.entries[2].state == .Badly
+    assert t.entries[2].text == "no rule"
+    assert t.revs[2] > before
+    assert !t.hear(.Claude, .Done { act: "unknown", ok: true, output: "" })
+}
+
+test "the end of a turn leaves nothing going" {
+    let t = begun()
+    t.settle(.Codex)
+    assert t.entries[2].state == .Going
+    t.settle(.Claude)
+    assert t.entries[1].state == .Well
+    assert t.entries[2].state == .Stopped
+}
+
+test "cutting never splits a character" {
+    assert shorten("ab漢字", 3) == "ab\n…"
+    assert shorten("ab", 3) == "ab"
+}

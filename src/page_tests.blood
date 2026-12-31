@@ -1,0 +1,64 @@
+namespace capillary.page
+
+priv fn shown(src: str, width: u64) -> str {
+    let out: Vec<Line> = []
+    markdown(src, width, mut out)
+    let s = ""
+    for l in out { s.push("${l.plain()}\n") }
+    s
+}
+
+test "paragraphs wrap at words and keep a gap" {
+    assert shown("one two three four\n\nfive", 10) == "one two\nthree four\n\nfive\n"
+}
+
+test "looks survive wrapping" {
+    let out: Vec<Line> = []
+    markdown("a **b c** `d`", 40, mut out)
+    assert out[0].runs[1] == .{ text: "b c", look: .{ bold: true } }
+    assert out[0].runs[3] == .{ text: "d", look: .{ ink: .Code } }
+}
+
+test "lists hang under their bullets" {
+    assert shown("Do:\n\n- first thing here\n- second\n  - inner\n", 14) == "Do:\n\n• first thing\n  here\n• second\n  • inner\n"
+    assert shown("1. a\n2. b\n", 20) == "1. a\n2. b\n"
+}
+
+test "code keeps its spaces and quotes keep their bar" {
+    assert shown("```c\nif (x)\n    y();\n```", 40) == "  if (x)\n      y();\n"
+    assert shown("> said\n> so", 40) == "│ said so\n"
+}
+
+test "a reply cut off in the middle still shows" {
+    assert shown("Look:\n\n```sh\nls -", 40) == "Look:\n\n  ls -\n"
+    assert shown("**bo", 40) == "**bo\n"
+}
+
+test "tables line up and shrink to fit" {
+    assert shown("| a | bb |\n|---|---|\n| ccc | d |\n", 40) == "a    bb  \nccc  d   \n"
+    let wide = shown("| name | words |\n|---|---|\n| x | a very long cell that cannot fit here |\n", 24)
+    for l in wide.lines() { assert l.str_width() <= 24 }
+}
+
+test "control codes never reach the terminal" {
+    let nasty = "a\u{1b}[2Jb\u{1b}]52;c;aGk=\u{7}c\nd"
+    assert !clean(nasty).contains("\u{1b}")
+    assert !clean(nasty).contains("\u{7}")
+    assert clean(nasty).lines().len() == 2
+    assert !shown(nasty, 40).contains("\u{1b}")
+}
+
+test "wide characters count as two columns" {
+    let out: Vec<Line> = []
+    text("漢字漢字漢字漢字", 9, .{}, "", mut out)
+    for l in out { assert l.plain().str_width() <= 9 }
+    assert out.len() == 2
+}
+
+test "changes are coloured by line" {
+    let out: Vec<Line> = []
+    diff("- old\n+ new\n same", 40, "", mut out)
+    assert out[0].runs[0].look.ink == .Removed
+    assert out[1].runs[0].look.ink == .Added
+    assert out[2].runs[0].look.ink == .Plain
+}
