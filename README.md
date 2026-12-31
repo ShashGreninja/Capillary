@@ -8,9 +8,9 @@
 
 [Install](#install) · [What it does](#what-it-does) · [Keys](#keys) · [Your subscriptions](#your-subscriptions) · [Benchmarks](BENCHMARKS.md) · [Known limits](#known-limits)
 
-<a href="https://cdn.jsdelivr.net/gh/ShashGreninja/capillary@da7080bfdb95c524da113b1652bb96677cb8e4e4/share/media/capillary.mp4"><img src="share/media/preview.webp" width="800" alt="Capillary in 28 seconds: click to watch with sound"></a>
+<a href="https://cdn.jsdelivr.net/gh/ShashGreninja/Capillary@da7080bfdb95c524da113b1652bb96677cb8e4e4/share/media/capillary.mp4"><img src="share/media/preview.webp" width="800" alt="Capillary in 28 seconds: click to watch with sound"></a>
 
-**[▶ Watch it with sound](https://cdn.jsdelivr.net/gh/ShashGreninja/capillary@da7080bfdb95c524da113b1652bb96677cb8e4e4/share/media/capillary.mp4)** (28 seconds, with some flashing)
+**[▶ Watch it with sound](https://cdn.jsdelivr.net/gh/ShashGreninja/Capillary@da7080bfdb95c524da113b1652bb96677cb8e4e4/share/media/capillary.mp4)** (28 seconds, with some flashing)
 
 </div>
 
@@ -70,7 +70,7 @@ You need Linux, git, and at least one of [Claude Code](https://claude.com/claude
 
 ```sh
 sudo dnf install clang lld
-git clone https://github.com/ShashGreninja/capillary && cd capillary
+git clone https://github.com/ShashGreninja/Capillary && cd Capillary
 ./build.sh
 ./install.sh            # for your user only; "./install.sh remove" undoes it
 ```
