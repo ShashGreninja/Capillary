@@ -27,7 +27,7 @@ and moving a live task from one model to the other. It is open source for others
 | Build order | Everything below, before the user tries it |
 | Test usage | Mostly replayed recordings; short real calls on the cheapest models |
 | Showcase | Honest benchmarks, including where capillary loses |
-| Publishing | Local git only, in `~/Projects/capillary`. Clean commits that read as a person's. Nothing is pushed |
+| Publishing | Public on GitHub, as with Artery. Clean, small commits |
 
 ## How it connects
 
