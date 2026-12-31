@@ -171,7 +171,7 @@ pub fn Task.behind(t: Task) -> bool {
 /// What the active agent will be told about the work it has missed.
 pub fn Task.brief(t: Task, changes: str) -> str {
     let told = t.half(t.side).told
-    capillary.handoff.write(t.talk.entries.view_of()[told..t.talk.entries.len()], t.side.other(), changes, capillary.handoff.BUDGET)
+    capillary.handoff.write(t.talk.entries.view_of()[told..t.talk.entries.len()], t.side, changes, capillary.handoff.BUDGET)
 }
 
 /// Says `text` to the active agent, starting it if needed. `changes` is the project's diff, which

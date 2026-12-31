@@ -12,10 +12,10 @@ priv fn story() -> Vec<capillary.talk.Entry> {
 }
 
 test "the next agent learns what was asked, done and broken" {
-    let s = write(story(), .Claude, "+int x;", BUDGET)
+    let s = write(story(), .Codex, "+int x;", BUDGET)
     assert s.contains("User: add a flag")
-    assert s.contains("[Edit main.c: done]")
-    assert s.contains("[Run make: failed]\nerror: x undeclared")
+    assert s.contains("[Claude: Edit main.c: done]")
+    assert s.contains("[Claude: Run make: failed]\nerror: x undeclared")
     assert s.contains("+int x;")
     assert s.contains("Claude, another coding agent")
     assert !s.contains("edited\n")
@@ -32,4 +32,21 @@ test "the user's words outlast everything else" {
     assert s.contains("filler number 199 ")
     assert !s.contains("filler number 3 ")
     assert s.contains("left out")
+}
+
+test "the record says who did what" {
+    let list: Vec<capillary.talk.Entry> = [
+        capillary.talk.you("go"),
+        .{ kind: .Deed, side: .Claude, act: .{ id: "1", verb: "Edit", target: "a" }, state: .Well },
+    ]
+    assert write(list, .Codex, "", BUDGET).contains("worked on by Claude, another coding agent, with")
+    // After a copy is applied, an agent starts anew and is told of its own work.
+    let own = write(list, .Claude, "", BUDGET)
+    assert own.contains("worked on by you in an earlier session, with")
+    assert !own.contains("Codex")
+    list.push(.{ kind: .Deed, side: .Codex, act: .{ id: "2", verb: "Run", target: "b" }, state: .Well })
+    let both = write(list, .Claude, "", BUDGET)
+    assert both.contains("by Codex, another coding agent, and by you in an earlier session")
+    assert both.contains("[Claude: Edit a: done]")
+    assert both.contains("[Codex: Run b: done]")
 }
