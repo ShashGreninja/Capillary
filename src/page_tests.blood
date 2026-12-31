@@ -68,3 +68,11 @@ test "changes are coloured by line" {
     assert out[1].runs[0].look.ink == .Added
     assert out[2].runs[0].look.ink == .Plain
 }
+
+test "a paragraph after a list starts at the margin again" {
+    let list: Vec<Line> = []
+    markdown("Two:\n- one\n- two\n\nAfter.\n\n1. a\n   - b\n\nEnd.", 40, mut list)
+    let s = ""
+    for l in list { s.push("${l.plain()}|") }
+    assert s == "Two:||• one|• two||After.||1. a|   • b||End.|"
+}

@@ -153,7 +153,12 @@ priv fn block(batch: md.Batch, i: u64, mut inlines: md.Inlines, width: u64, mut 
             let _ = p.margins.pop() ?? ""
             p.bullet = ""
         }
-        .EndList { .. } => p.tight = p.margins.len() > 0,
+        // The last item of each list ends with the list, without an `EndItem` of its own.
+        .EndList { count, .. } => {
+            for _ in 0..count { let _ = p.margins.pop() ?? "" }
+            p.bullet = ""
+            p.tight = p.margins.len() > 0
+        }
         .Heading { text: span, .. } => {
             gap(p, from, mut out)
             flow(span.slice(batch.text), .{ ink: .Accent, bold: true }, width, mut inlines, mut p, mut out)
